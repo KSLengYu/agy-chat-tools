@@ -1,0 +1,12 @@
+{
+  "name": "agy-chat-backup",
+  "displayName": "AGY Chat Backup",
+  "version": "0.2.0",
+  "logo": "assets/logo.svg",
+  "description": "One-way incremental backup and point-in-time restore for Antigravity conversations with a native Chat Backup sidebar UI, SQLite online snapshots, Markdown export, and rclone transport.",
+  "suggestedPrompts": [
+    "Open the Chat Backup graphical dashboard",
+    "Run a dry-run incremental backup of my Antigravity chats",
+    "List available backup snapshots and restore a conversation"
+  ]
+}

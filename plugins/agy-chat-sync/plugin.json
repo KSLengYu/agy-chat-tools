@@ -1,0 +1,12 @@
+{
+  "name": "agy-chat-sync",
+  "displayName": "AGY Chat Sync",
+  "version": "0.2.0",
+  "logo": "assets/logo.svg",
+  "description": "Two-way multi-device conversation sync for Antigravity with a native Chat Sync sidebar UI, 3-way conflict detection, fork-on-conflict, tombstones, write-ahead intent journals, offline peek, and path mapping.",
+  "suggestedPrompts": [
+    "Open the Chat Sync graphical dashboard",
+    "Run a dry-run two-way sync across my devices",
+    "Peek at a synced or staged conversation without restarting Antigravity"
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "agy-chat-tools",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/KSLengYu/agy-chat-tools#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KSLengYu/agy-chat-tools.git"
+  },
+  "description": "Standalone cross-platform Antigravity chat backup (agy-chat-backup) and two-way sync (agy-chat-sync) plugins with native MCP App UIs.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "sync-shared": "node scripts/sync-shared.mjs",
+    "sync-shared:check": "node scripts/sync-shared.mjs --check",
+    "build-ui": "node scripts/build-ui.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "install-plugins": "node scripts/install.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "esbuild": "^0.28.2"
+  }
+}
