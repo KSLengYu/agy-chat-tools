@@ -41,7 +41,7 @@ export async function runBackup(opts = {}) {
   const agyDataDir = opts.agyDataDir || getAgyDataDir();
 
   const backupDataDir = getBackupDataDir();
-  const releaseLock = dryRun ? () => {} : acquireLock();
+  const releaseLock = dryRun ? () => {} : acquireLock({ source: opts.source || 'cli', mode: 'backup' });
   const shutdown = createShutdownController(opts.abortSignal || null);
   const mutex = createAsyncMutex();
 
@@ -153,42 +153,47 @@ export async function runBackup(opts = {}) {
           if (shutdown.isStopping()) return;
 
           const tarPath = path.join(tempDir, `${cid}.tar.gz`);
-          const packed = await packConversationBundle(agyDataDir, cid, tarPath, {
-            profile,
-            maxBrainFileMb,
-            pathMapperCtx: pathCtx,
-            fingerprint: fp,
-          });
+          const mdPath = path.join(tempDir, `${cid}.md`);
+          let packed;
+          let versionId;
+          try {
+            packed = await packConversationBundle(agyDataDir, cid, tarPath, {
+              profile,
+              maxBrainFileMb,
+              pathMapperCtx: pathCtx,
+              fingerprint: fp,
+              tempRoot: tempDir,
+            });
 
-          const versionId = `${packed.bundleSha256.slice(0, 16)}-${fp.stepCount}`;
-          const versionDir = `conversations/${cid}/versions/${versionId}`;
-          const bundleRel = `${versionDir}/bundle.tar.gz`;
-          const manifestRel = `${versionDir}/manifest.json`;
+            versionId = `${packed.bundleSha256.slice(0, 16)}-${fp.stepCount}`;
+            const versionDir = `conversations/${cid}/versions/${versionId}`;
+            const bundleRel = `${versionDir}/bundle.tar.gz`;
+            const manifestRel = `${versionDir}/manifest.json`;
 
-          // 2-phase commit: upload bundle FIRST, then version manifest, then latest.json
-          await transport.uploadFileAsync(tarPath, bundleRel);
+            // 2-phase commit: upload bundle FIRST, then version manifest, then latest.json
+            await transport.uploadFileAsync(tarPath, bundleRel);
 
-          const versionManifest = {
-            ...packed.manifest,
-            versionId,
-            bundleRel,
-            bundleSha256: packed.bundleSha256,
-            sizeBytes: packed.sizeBytes,
-            entryCount: packed.entryCount,
-            uploadedAt: new Date().toISOString(),
-            deviceName: cfg.deviceName,
-          };
-          await transport.writeJsonAtomicAsync(manifestRel, versionManifest);
-          await transport.writeJsonAtomicAsync(`conversations/${cid}/latest.json`, versionManifest);
+            const versionManifest = {
+              ...packed.manifest,
+              versionId,
+              bundleRel,
+              bundleSha256: packed.bundleSha256,
+              sizeBytes: packed.sizeBytes,
+              entryCount: packed.entryCount,
+              uploadedAt: new Date().toISOString(),
+              deviceName: cfg.deviceName,
+            };
+            await transport.writeJsonAtomicAsync(manifestRel, versionManifest);
+            await transport.writeJsonAtomicAsync(`conversations/${cid}/latest.json`, versionManifest);
 
-          if (exportMd) {
-            const mdPath = path.join(tempDir, `${cid}.md`);
-            await exportConversationMarkdown(agyDataDir, cid, mdPath, { summaryRow: conv.summary });
-            await transport.uploadFileAsync(mdPath, `markdown/${cid}.md`);
-            try { fs.unlinkSync(mdPath); } catch { /* ignore */ }
+            if (exportMd) {
+              await exportConversationMarkdown(agyDataDir, cid, mdPath, { summaryRow: conv.summary });
+              await transport.uploadFileAsync(mdPath, `markdown/${cid}.md`);
+            }
+          } finally {
+            try { if (fs.existsSync(tarPath)) fs.unlinkSync(tarPath); } catch { /* ignore */ }
+            try { if (fs.existsSync(mdPath)) fs.unlinkSync(mdPath); } catch { /* ignore */ }
           }
-
-          try { fs.unlinkSync(tarPath); } catch { /* ignore */ }
 
           const entry = {
             versionId,

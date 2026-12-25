@@ -104,6 +104,9 @@ test('agy-chat-backup MCP App handshake, metadata, HTML resource, and app tools'
     const openRes = await client.request('tools/call', { name: 'open_chat_backup', arguments: {} });
     assert.ok(openRes.content[0].text.includes('Chat Backup ready'));
     assert.equal(openRes.structuredContent.configured, true);
+    assert.equal(openRes.structuredContent.version, '0.2.1');
+    assert.ok(toolsRes.tools.find((t) => t.name === 'backup_check_update'));
+    assert.ok(toolsRes.tools.find((t) => t.name === 'backup_clear_lock'));
 
     const jobStart = await client.request('tools/call', { name: 'backup_start_job', arguments: { dryRun: true } });
     assert.ok(jobStart.structuredContent.jobId);
@@ -166,6 +169,35 @@ test('agy-chat-sync MCP App handshake, metadata, HTML resource, and app tools', 
     const dash = (await client.request('tools/call', { name: 'sync_dashboard_state', arguments: {} })).structuredContent;
     assert.equal(dash.configured, true);
     assert.equal(dash.pendingJournals, 0);
+    assert.equal(dash.version, '0.2.1');
+    assert.ok(toolsRes.tools.find((t) => t.name === 'sync_check_update'));
+    assert.ok(toolsRes.tools.find((t) => t.name === 'sync_clear_lock'));
+
+    // Simulate active external background hook lock -> UI attaches cleanly without throwing
+    const lockPath = path.join(agyDir, 'plugin_data', 'agy-chat-sync', 'sync.lock');
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(lockPath, JSON.stringify({
+      pid: process.pid,
+      token: 'ext-hook-test',
+      source: 'hook',
+      mode: 'sync',
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    }));
+    const dashBusy = (await client.request('tools/call', { name: 'sync_dashboard_state', arguments: {} })).structuredContent;
+    assert.equal(dashBusy.activeJob?.running, true);
+    assert.equal(dashBusy.activeJob?.external, true);
+    assert.equal(dashBusy.activeJob?.source, 'hook');
+
+    const attached = (await client.request('tools/call', { name: 'sync_start_job', arguments: { mode: 'sync', dryRun: false } })).structuredContent;
+    assert.equal(attached.running, true);
+    assert.equal(attached.attached, true);
+    assert.equal(attached.external, true);
+    assert.equal(attached.jobId, 'external');
+
+    fs.unlinkSync(lockPath);
+    const doneExt = (await client.request('tools/call', { name: 'sync_job_status', arguments: { jobId: 'external' } })).structuredContent;
+    assert.equal(doneExt.running, false);
 
     const mapped = (await client.request('tools/call', {
       name: 'sync_manage_paths',

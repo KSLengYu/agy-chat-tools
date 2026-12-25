@@ -39,6 +39,9 @@ export async function createMcpBridge({ name, version = '0.1.0', onInitialData }
     return {
       isStandalone: true,
       callTool,
+      openLink: (url) => {
+        if (url) window.open(url, '_blank', 'noopener,noreferrer');
+      },
       getCapabilities: () => ({ serverTools: {} }),
     };
   }
@@ -76,6 +79,18 @@ export async function createMcpBridge({ name, version = '0.1.0', onInitialData }
     isStandalone: false,
     receivedInitial: () => receivedInitial,
     callTool,
+    openLink: async (url) => {
+      if (!url) return;
+      try {
+        if (typeof app.openLink === 'function') {
+          await app.openLink({ url });
+          return;
+        }
+      } catch {
+        // fall back to window.open
+      }
+      window.open(url, '_blank', 'noopener,noreferrer');
+    },
     getCapabilities: () => app.getHostCapabilities() || {},
   };
 }

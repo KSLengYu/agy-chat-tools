@@ -47,6 +47,8 @@ export function installSchedule(cliPath, { intervalMin = 15, dryRun = false } = 
     <string>${xmlEscape(cliPath)}</string>
     <string>sync</string>
     <string>--quiet</string>
+    <string>--source</string>
+    <string>schedule</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -74,7 +76,7 @@ export function installSchedule(cliPath, { intervalMin = 15, dryRun = false } = 
   }
 
   if (kind === 'windows') {
-    const cmd = `schtasks /Create /TN "${WIN_TASK}" /SC MINUTE /MO ${mins} /TR "\\"${nodeBin}\\" \\"${cliPath}\\" sync --quiet" /F`;
+    const cmd = `schtasks /Create /TN "${WIN_TASK}" /SC MINUTE /MO ${mins} /TR "\\"${nodeBin}\\" \\"${cliPath}\\" sync --quiet --source schedule" /F`;
     const xml = `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
@@ -93,7 +95,7 @@ export function installSchedule(cliPath, { intervalMin = 15, dryRun = false } = 
   <Actions Context="Author">
     <Exec>
       <Command>${xmlEscape(nodeBin)}</Command>
-      <Arguments>"${xmlEscape(cliPath)}" sync --quiet</Arguments>
+      <Arguments>"${xmlEscape(cliPath)}" sync --quiet --source schedule</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -105,7 +107,7 @@ export function installSchedule(cliPath, { intervalMin = 15, dryRun = false } = 
     return { platform: 'windows', installed: res.status === 0, taskName: WIN_TASK, command: cmd, intervalMin: mins, error: res.status === 0 ? null : (res.stderr || '').trim() };
   }
 
-  const service = `[Unit]\nDescription=Antigravity Chat Sync\n\n[Service]\nType=oneshot\nExecStart=${nodeBin} "${cliPath}" sync --quiet\n`;
+  const service = `[Unit]\nDescription=Antigravity Chat Sync\n\n[Service]\nType=oneshot\nExecStart=${nodeBin} "${cliPath}" sync --quiet --source schedule\n`;
   const timer = `[Unit]\nDescription=Periodic Antigravity Chat Sync\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=${mins}min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n`;
   if (dryRun) return { platform: 'linux', dryRun: true, service, timer };
   fs.mkdirSync(path.dirname(paths.linuxService), { recursive: true });

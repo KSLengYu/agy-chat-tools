@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getAgyDataDir, getAgyPaths, isValidUuid } from './core/agy-paths.mjs';
-import { extractTarGz, sha256Buffer, sha256FileSync } from './core/archive-bundle.mjs';
+import { extractTarGzStream, sha256Buffer, sha256FileSync } from './core/archive-bundle.mjs';
 import {
   computeConversationFingerprint,
   packConversationBundle,
@@ -171,48 +171,54 @@ async function ensureProtocol(transport) {
 
 async function pushLocalConversation(transport, agyDataDir, cid, fp, prevRemote, cfg, pathCtx, tempDir) {
   const tarPath = path.join(tempDir, `${cid}.tar.gz`);
-  const res = await packConversationBundle(agyDataDir, cid, tarPath, {
-    profile: cfg.profile,
-    maxBrainFileMb: cfg.maxBrainFileMb,
-    pathMapperCtx: pathCtx,
-    fingerprint: fp,
-  });
+  let res;
+  try {
+    res = await packConversationBundle(agyDataDir, cid, tarPath, {
+      profile: cfg.profile,
+      maxBrainFileMb: cfg.maxBrainFileMb,
+      pathMapperCtx: pathCtx,
+      fingerprint: fp,
+      tempRoot: tempDir,
+    });
 
-  const rev = Number(prevRemote?.rev || 0) + 1;
-  const blobRel = `blobs/${cid}/${res.bundleSha256.slice(0, 16)}-${fp.stepCount}.tar.gz`;
-  // Two-phase commit: upload immutable blob FIRST, then commit index/<uuid>.json LAST
-  await transport.uploadFileAsync(tarPath, blobRel);
-  try { fs.unlinkSync(tarPath); } catch { /* ignore */ }
+    const rev = Number(prevRemote?.rev || 0) + 1;
+    const blobRel = `blobs/${cid}/${res.bundleSha256.slice(0, 16)}-${fp.stepCount}.tar.gz`;
+    // Two-phase commit: upload immutable blob FIRST, then commit index/<uuid>.json LAST
+    await transport.uploadFileAsync(tarPath, blobRel);
 
-  const nowIso = new Date().toISOString();
-  const indexDoc = {
-    formatVersion: PROTOCOL_VERSION,
-    conversationId: cid,
-    rev,
-    deleted: false,
-    contentHash: fp.contentHash,
-    stepsHash: fp.stepsHash,
-    annotationsHash: fp.annotationsHash,
-    annotations: fp.annotations,
-    annotationsUpdatedAt: nowIso,
-    stepCount: fp.stepCount,
-    lastModifiedTime: fp.lastModifiedTime,
-    title: fp.title,
-    blobRel,
-    bundleSha256: res.bundleSha256,
-    sizeBytes: res.sizeBytes,
-    profile: cfg.profile,
-    canonicalWorkspaceUris: fp.canonicalWorkspaceUris,
-    projectId: fp.summaryRow?.project_id || '',
-    updatedAt: nowIso,
-    updatedBy: cfg.deviceId,
-    updatedByName: cfg.deviceName,
-  };
-  await transport.writeJsonAtomicAsync(`index/${cid}.json`, indexDoc);
-  return { indexDoc, sizeBytes: res.sizeBytes };
+    const nowIso = new Date().toISOString();
+    const indexDoc = {
+      formatVersion: PROTOCOL_VERSION,
+      conversationId: cid,
+      rev,
+      deleted: false,
+      contentHash: fp.contentHash,
+      stepsHash: fp.stepsHash,
+      annotationsHash: fp.annotationsHash,
+      annotations: fp.annotations,
+      annotationsUpdatedAt: nowIso,
+      stepCount: fp.stepCount,
+      lastModifiedTime: fp.lastModifiedTime,
+      title: fp.title,
+      blobRel,
+      bundleSha256: res.bundleSha256,
+      sizeBytes: res.sizeBytes,
+      profile: cfg.profile,
+      canonicalWorkspaceUris: fp.canonicalWorkspaceUris,
+      projectId: fp.summaryRow?.project_id || '',
+      updatedAt: nowIso,
+      updatedBy: cfg.deviceId,
+      updatedByName: cfg.deviceName,
+    };
+    await transport.writeJsonAtomicAsync(`index/${cid}.json`, indexDoc);
+    return { indexDoc, sizeBytes: res.sizeBytes };
+  } finally {
+    removeFileQuiet(tarPath);
+  }
 }
 
 async function downloadAndVerifyBundle(transport, remoteIdx, destDir) {
+  fs.mkdirSync(destDir, { recursive: true });
   const bundlePath = path.join(destDir, 'bundle.tar.gz');
   await transport.downloadFileAsync(remoteIdx.blobRel, bundlePath);
   if (remoteIdx.bundleSha256) {
@@ -222,7 +228,7 @@ async function downloadAndVerifyBundle(transport, remoteIdx, destDir) {
     }
   }
   const extractDir = path.join(destDir, 'extracted');
-  extractTarGz(bundlePath, extractDir);
+  await extractTarGzStream(bundlePath, extractDir);
   const stagedDb = path.join(extractDir, 'db', 'conversation.db');
   const check = await verifySqliteIntegrity(stagedDb);
   if (!check.ok) {
@@ -231,17 +237,19 @@ async function downloadAndVerifyBundle(transport, remoteIdx, destDir) {
   return { bundlePath, extractDir, stagedDb };
 }
 
-function saveToStaging(cid, remoteIdx, bundlePath, reason) {
+async function saveToStaging(cid, remoteIdx, bundlePath, reason) {
   const stageDir = path.join(getStagingDir(), cid);
   fs.mkdirSync(stageDir, { recursive: true });
   const stagedTar = path.join(stageDir, 'bundle.tar.gz');
   fs.copyFileSync(bundlePath, stagedTar);
 
-  // Extract transcript.jsonl for immediate read-only `peek` without touching live AGY files
+  // Extract only transcript.jsonl for read-only `peek` (avoid duplicating 300MB+ SQLite DBs)
   try {
     const tmpExtract = path.join(stageDir, 'preview');
     fs.rmSync(tmpExtract, { recursive: true, force: true });
-    extractTarGz(stagedTar, tmpExtract);
+    await extractTarGzStream(stagedTar, tmpExtract, {
+      filter: (relName) => relName === 'brain/.system_generated/logs/transcript.jsonl',
+    });
   } catch {
     // non-fatal
   }
@@ -281,6 +289,15 @@ function removeFileQuiet(filePath) {
   }
 }
 
+function removeDirQuiet(dirPath) {
+  if (!dirPath) return;
+  try {
+    if (fs.existsSync(dirPath)) fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+}
+
 async function applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, { overrideAnnotations, backupLocalTrash = true, precomputedTrashPath = null } = {}) {
   const paths = getAgyPaths(agyDataDir);
   const stagedDb = path.join(extractDir, 'db', 'conversation.db');
@@ -296,18 +313,22 @@ async function applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteId
   const canonUris = remoteIdx.canonicalWorkspaceUris || innerManifest.canonicalWorkspaceUris || [];
   const origUris = innerManifest.originalWorkspaceUris || [];
   const uriRewriter = buildUriRewriterToLocal(canonUris, origUris, pathCtx);
-  const mappedProjectId = mapProjectId(remoteIdx.projectId || innerManifest.projectId || '', cfg);
+  const origProjectId = remoteIdx.projectId || innerManifest.projectId || '';
+  const hasExplicitProjectMap = Boolean(
+    origProjectId && cfg.projectIdMap && cfg.projectIdMap[origProjectId] && cfg.projectIdMap[origProjectId] !== origProjectId,
+  );
+  const mappedProjectId = hasExplicitProjectMap ? cfg.projectIdMap[origProjectId] : origProjectId;
 
-  // Rewrite trajectory_metadata_blob URIs & project_id for local OS
+  // Rewrite trajectory_metadata_blob URIs & explicitly mapped project_id for local OS.
+  // Preserve field 6 (may reference a parent/branch conversation UUID rather than cid).
   let db;
   try {
     db = await openSqliteReadWrite(stagedDb);
     const tmbRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1;").get();
     if (tmbRow && tmbRow.data) {
       const rewritten = rewriteTrajectoryMetadata(Buffer.from(tmbRow.data), {
-        conversationId: cid,
         uriRewriter,
-        projectId: mappedProjectId || undefined,
+        ...(hasExplicitProjectMap ? { projectId: mappedProjectId } : {}),
       });
       db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main';").run(rewritten);
     }
@@ -370,9 +391,8 @@ async function applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteId
     try {
       rawSummaryBytes = rewriteRawSummary(rawSummaryBytes, {
         title: finalAnn?.title || summaryRow?.title || remoteIdx.title,
-        conversationId: cid,
         uriRewriter,
-        projectId: mappedProjectId || undefined,
+        ...(hasExplicitProjectMap ? { projectId: mappedProjectId } : {}),
       });
     } catch {
       // keep original bytes
@@ -403,10 +423,13 @@ async function applyMetadataOnlyLocally(agyDataDir, cid, mergedAnn, remoteIdx, c
   if (rawBytes && rawBytes.length > 0) {
     try {
       const uriRewriter = buildUriRewriterToLocal(remoteIdx?.canonicalWorkspaceUris || [], [], pathCtx);
+      const hasExplicitProjectMap = Boolean(
+        row.project_id && cfg.projectIdMap && cfg.projectIdMap[row.project_id] && cfg.projectIdMap[row.project_id] !== row.project_id,
+      );
       rawBytes = rewriteRawSummary(rawBytes, {
         title: newTitle,
         uriRewriter,
-        projectId: mapProjectId(row.project_id, cfg) || undefined,
+        ...(hasExplicitProjectMap ? { projectId: cfg.projectIdMap[row.project_id] } : {}),
       });
     } catch {
       // ignore
@@ -422,7 +445,9 @@ async function applyMetadataOnlyLocally(agyDataDir, cid, mergedAnn, remoteIdx, c
 function recordBaseState(state, cid, fp, remoteIdx) {
   state.conversations[cid] = {
     baseContentHash: fp.contentHash,
+    remoteContentHash: remoteIdx?.contentHash || fp.contentHash,
     baseAnnotationsHash: fp.annotationsHash,
+    remoteAnnotationsHash: remoteIdx?.annotationsHash || fp.annotationsHash,
     baseAnnotations: fp.annotations,
     baseStepCount: fp.stepCount,
     lastRev: remoteIdx.rev,
@@ -468,7 +493,7 @@ export async function recoverPendingJournals(agyDataDir, cfg, pathCtx, state) {
           const tmpDir = createManagedTempDir(syncDataDir, 'recover');
           try {
             const extractDir = path.join(tmpDir, 'extracted');
-            extractTarGz(record.stagedBundlePath, extractDir);
+            await extractTarGzStream(record.stagedBundlePath, extractDir);
             const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, record.remoteIdx, cfg, pathCtx, {
               overrideAnnotations: record.overrideAnnotations,
               backupLocalTrash: false,
@@ -483,9 +508,10 @@ export async function recoverPendingJournals(agyDataDir, cfg, pathCtx, state) {
               recordBaseState(state, cid, newFp, record.remoteIdx);
               saveSyncState(state);
               removeStagedEntry(cid);
+              removeDirQuiet(record.trashPath);
               recovered.push({ conversationId: cid, op: 'apply', outcome: 'replayed-bundle', restoredFromTrash });
             } else {
-              saveToStaging(cid, record.remoteIdx, record.stagedBundlePath, `recover:${applied.reason}`);
+              await saveToStaging(cid, record.remoteIdx, record.stagedBundlePath, `recover:${applied.reason}`);
               recovered.push({ conversationId: cid, op: 'apply', outcome: 're-staged', restoredFromTrash });
             }
           } finally {
@@ -558,7 +584,7 @@ export async function runSync(opts = {}) {
     throw new Error(`Invalid profile "${cfg.profile}"`);
   }
 
-  const releaseLock = dryRun ? () => {} : acquireLock();
+  const releaseLock = dryRun ? () => {} : acquireLock({ source: opts.source || 'cli', mode });
   const shutdown = createShutdownController(opts.abortSignal || null);
   const localMutex = createAsyncMutex();
 
@@ -571,6 +597,7 @@ export async function runSync(opts = {}) {
     if (!dryRun) {
       recovered = await recoverPendingJournals(agyDataDir, cfg, pathCtx, state);
       cleanupStaleTempDirs(syncDataDir);
+      pruneExpiredTrash(cfg.trashRetentionDays, cfg.maxTrashMb);
       transport.mkdir('index');
       transport.mkdir('blobs');
       transport.mkdir('leases');
@@ -652,7 +679,7 @@ export async function runSync(opts = {}) {
 
           // Case C: Local deleted, was previously tracked, remote exists (not deleted)
           if (!localConv && base && !base.deleted && remoteIdx && !remoteIdx.deleted) {
-            const remoteChanged = remoteIdx.contentHash !== base.baseContentHash;
+            const remoteChanged = remoteIdx.contentHash !== (base.remoteContentHash || base.baseContentHash);
             const remoteModifiedAfterBase = parseMs(remoteIdx.lastModifiedTime || remoteIdx.updatedAt) > parseMs(base.lastSyncedAt);
             if (remoteChanged && remoteModifiedAfterBase) {
               if (mode === 'push') return;
@@ -664,29 +691,33 @@ export async function runSync(opts = {}) {
                 return;
               }
               const dlDir = path.join(tempDir, `dl-${cid}`);
-              const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
-              await localMutex(async () => {
-                const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
-                writeJournal(syncDataDir, cid, {
-                  op: 'apply',
-                  remoteIdx,
-                  stagedBundlePath: journalBundle,
-                  bundleSha256: remoteIdx.bundleSha256,
+              try {
+                const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
+                await localMutex(async () => {
+                  const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
+                  writeJournal(syncDataDir, cid, {
+                    op: 'apply',
+                    remoteIdx,
+                    stagedBundlePath: journalBundle,
+                    bundleSha256: remoteIdx.bundleSha256,
+                  });
+                  const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, { backupLocalTrash: false });
+                  if (applied.applied) {
+                    const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
+                    recordBaseState(state, cid, newFp, remoteIdx);
+                    saveSyncState(state);
+                    clearJournal(syncDataDir, cid);
+                    removeFileQuiet(journalBundle);
+                    report.revived++;
+                    report.actions.push({ conversationId: cid, action: 'revived-from-remote', reason: 'edit-after-delete' });
+                  } else {
+                    clearJournal(syncDataDir, cid);
+                    removeFileQuiet(journalBundle);
+                  }
                 });
-                const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, { backupLocalTrash: false });
-                if (applied.applied) {
-                  const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
-                  recordBaseState(state, cid, newFp, remoteIdx);
-                  saveSyncState(state);
-                  clearJournal(syncDataDir, cid);
-                  removeFileQuiet(journalBundle);
-                  report.revived++;
-                  report.actions.push({ conversationId: cid, action: 'revived-from-remote', reason: 'edit-after-delete' });
-                } else {
-                  clearJournal(syncDataDir, cid);
-                  removeFileQuiet(journalBundle);
-                }
-              });
+              } finally {
+                removeDirQuiet(dlDir);
+              }
             } else {
               if (mode === 'pull') return;
               if (dryRun) {
@@ -769,32 +800,36 @@ export async function runSync(opts = {}) {
             }
             if (shutdown.isStopping()) return;
             const dlDir = path.join(tempDir, `dl-${cid}`);
-            const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
-            await localMutex(async () => {
-              const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
-              writeJournal(syncDataDir, cid, {
-                op: 'apply',
-                remoteIdx,
-                stagedBundlePath: journalBundle,
-                bundleSha256: remoteIdx.bundleSha256,
-              });
-              const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, { backupLocalTrash: false });
-              if (!applied.applied) {
-                saveToStaging(cid, remoteIdx, bundlePath, applied.reason);
+            try {
+              const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
+              await localMutex(async () => {
+                const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
+                writeJournal(syncDataDir, cid, {
+                  op: 'apply',
+                  remoteIdx,
+                  stagedBundlePath: journalBundle,
+                  bundleSha256: remoteIdx.bundleSha256,
+                });
+                const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, { backupLocalTrash: false });
+                if (!applied.applied) {
+                  await saveToStaging(cid, remoteIdx, bundlePath, applied.reason);
+                  clearJournal(syncDataDir, cid);
+                  removeFileQuiet(journalBundle);
+                  report.staged++;
+                  report.actions.push({ conversationId: cid, action: 'staged-new', reason: applied.reason });
+                  return;
+                }
+                const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
+                recordBaseState(state, cid, newFp, remoteIdx);
+                saveSyncState(state);
                 clearJournal(syncDataDir, cid);
                 removeFileQuiet(journalBundle);
-                report.staged++;
-                report.actions.push({ conversationId: cid, action: 'staged-new', reason: applied.reason });
-                return;
-              }
-              const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
-              recordBaseState(state, cid, newFp, remoteIdx);
-              saveSyncState(state);
-              clearJournal(syncDataDir, cid);
-              removeFileQuiet(journalBundle);
-              report.pulled++;
-              report.actions.push({ conversationId: cid, action: 'pulled-new', title: remoteIdx.title, rev: remoteIdx.rev });
-            });
+                report.pulled++;
+                report.actions.push({ conversationId: cid, action: 'pulled-new', title: remoteIdx.title, rev: remoteIdx.rev });
+              });
+            } finally {
+              removeDirQuiet(dlDir);
+            }
             return;
           }
 
@@ -864,21 +899,29 @@ export async function runSync(opts = {}) {
             return;
           }
 
-          // Both localFp and non-deleted remoteIdx exist
-          const baseContentHash = base?.baseContentHash || null;
-          const baseAnnHash = base?.baseAnnotationsHash || null;
-          const localContentChanged = baseContentHash ? localFp.contentHash !== baseContentHash : localFp.contentHash !== remoteIdx.contentHash;
-          const remoteContentChanged = baseContentHash ? remoteIdx.contentHash !== baseContentHash : localFp.contentHash !== remoteIdx.contentHash;
-          const sameContent = localFp.contentHash === remoteIdx.contentHash;
+          // Both localFp and non-deleted remoteIdx exist (track local & remote base hashes separately)
+          const baseLocalContentHash = base?.baseContentHash || null;
+          const baseRemoteContentHash = base?.remoteContentHash || base?.baseContentHash || null;
+          const localContentChanged = baseLocalContentHash ? localFp.contentHash !== baseLocalContentHash : localFp.contentHash !== remoteIdx.contentHash;
+          const remoteContentChanged = baseRemoteContentHash ? remoteIdx.contentHash !== baseRemoteContentHash : localFp.contentHash !== remoteIdx.contentHash;
+          const sameContent = localFp.contentHash === remoteIdx.contentHash || (!localContentChanged && !remoteContentChanged);
 
-          const localAnnChanged = baseAnnHash ? localFp.annotationsHash !== baseAnnHash : localFp.annotationsHash !== remoteIdx.annotationsHash;
-          const remoteAnnChanged = baseAnnHash ? remoteIdx.annotationsHash !== baseAnnHash : localFp.annotationsHash !== remoteIdx.annotationsHash;
-          const sameAnn = localFp.annotationsHash === remoteIdx.annotationsHash;
+          const baseLocalAnnHash = base?.baseAnnotationsHash || null;
+          const baseRemoteAnnHash = base?.remoteAnnotationsHash || base?.baseAnnotationsHash || null;
+          const localAnnChanged = baseLocalAnnHash ? localFp.annotationsHash !== baseLocalAnnHash : localFp.annotationsHash !== remoteIdx.annotationsHash;
+          const remoteAnnChanged = baseRemoteAnnHash ? remoteIdx.annotationsHash !== baseRemoteAnnHash : localFp.annotationsHash !== remoteIdx.annotationsHash;
+          const sameAnn = localFp.annotationsHash === remoteIdx.annotationsHash || (!localAnnChanged && !remoteAnnChanged);
 
           // Fully in sync!
           if (sameContent && sameAnn) {
             await localMutex(async () => {
-              if (!base || base.lastRev !== remoteIdx.rev || base.baseContentHash !== localFp.contentHash) {
+              if (
+                !base
+                || base.lastRev !== remoteIdx.rev
+                || base.baseContentHash !== localFp.contentHash
+                || base.remoteContentHash !== remoteIdx.contentHash
+                || base.remoteAnnotationsHash !== remoteIdx.annotationsHash
+              ) {
                 recordBaseState(state, cid, localFp, remoteIdx);
                 saveSyncState(state);
               }
@@ -1006,78 +1049,84 @@ export async function runSync(opts = {}) {
             if (shutdown.isStopping()) return;
 
             const dlDir = path.join(tempDir, `dl-${cid}`);
-            const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
-
-            if (busy.busy) {
-              await localMutex(async () => {
-                saveToStaging(cid, remoteIdx, bundlePath, busy.reason);
-                report.staged++;
-                report.actions.push({ conversationId: cid, action: 'staged-busy', reason: busy.reason, title: remoteIdx.title });
-              });
-              return;
-            }
-
-            let overrideAnn;
-            let pushMergedMeta = false;
-            if (localAnnChanged) {
-              overrideAnn = mergeAnnotationsLww(base?.baseAnnotations || {}, localFp.annotations, remoteIdx.annotations || {}, parseMs(localFp.lastModifiedTime), parseMs(remoteIdx.annotationsUpdatedAt || remoteIdx.updatedAt));
-              const mergedHash = annotationsHashOf(overrideAnn, remoteIdx.title);
-              if (mergedHash !== remoteIdx.annotationsHash) pushMergedMeta = true;
-            }
-
-            let finalRemote = remoteIdx;
-            if (pushMergedMeta && mode !== 'pull') {
-              const mergedHash = annotationsHashOf(overrideAnn, remoteIdx.title);
-              finalRemote = {
-                ...remoteIdx,
-                rev: Number(remoteIdx.rev || 0) + 1,
-                annotations: overrideAnn,
-                annotationsHash: mergedHash,
-                title: overrideAnn.title || remoteIdx.title,
-                annotationsUpdatedAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-                updatedBy: cfg.deviceId,
-                updatedByName: cfg.deviceName,
-              };
-            }
-
             let applySucceeded = false;
-            await localMutex(async () => {
-              const trashPath = fs.existsSync(paths.conversationDb(cid))
-                ? moveConversationToTrash(agyDataDir, cid, getTrashDir(), 'pre-apply')
-                : null;
-              const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
-              writeJournal(syncDataDir, cid, {
-                op: 'apply',
-                remoteIdx: finalRemote,
-                stagedBundlePath: journalBundle,
-                bundleSha256: remoteIdx.bundleSha256,
-                overrideAnnotations: overrideAnn,
-                trashPath,
-              });
-              const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, finalRemote, cfg, pathCtx, {
-                overrideAnnotations: overrideAnn,
-                backupLocalTrash: false,
-                precomputedTrashPath: trashPath,
-              });
-              if (!applied.applied) {
-                saveToStaging(cid, finalRemote, bundlePath, applied.reason);
-                clearJournal(syncDataDir, cid);
-                removeFileQuiet(journalBundle);
-                report.staged++;
-                report.actions.push({ conversationId: cid, action: 'staged-locked', reason: applied.reason });
+            let pushMergedMeta = false;
+            let finalRemote = remoteIdx;
+            try {
+              const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
+
+              if (busy.busy) {
+                await localMutex(async () => {
+                  await saveToStaging(cid, remoteIdx, bundlePath, busy.reason);
+                  report.staged++;
+                  report.actions.push({ conversationId: cid, action: 'staged-busy', reason: busy.reason, title: remoteIdx.title });
+                });
                 return;
               }
-              applySucceeded = true;
-              removeStagedEntry(cid);
-              const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
-              recordBaseState(state, cid, newFp, finalRemote);
-              saveSyncState(state);
-              clearJournal(syncDataDir, cid);
-              removeFileQuiet(journalBundle);
-              report.pulled++;
-              report.actions.push({ conversationId: cid, action: 'pulled-ff', title: remoteIdx.title, rev: finalRemote.rev });
-            });
+
+              let overrideAnn;
+              if (localAnnChanged) {
+                overrideAnn = mergeAnnotationsLww(base?.baseAnnotations || {}, localFp.annotations, remoteIdx.annotations || {}, parseMs(localFp.lastModifiedTime), parseMs(remoteIdx.annotationsUpdatedAt || remoteIdx.updatedAt));
+                const mergedHash = annotationsHashOf(overrideAnn, remoteIdx.title);
+                if (mergedHash !== remoteIdx.annotationsHash) pushMergedMeta = true;
+              }
+
+              if (pushMergedMeta && mode !== 'pull') {
+                const mergedHash = annotationsHashOf(overrideAnn, remoteIdx.title);
+                finalRemote = {
+                  ...remoteIdx,
+                  rev: Number(remoteIdx.rev || 0) + 1,
+                  annotations: overrideAnn,
+                  annotationsHash: mergedHash,
+                  title: overrideAnn.title || remoteIdx.title,
+                  annotationsUpdatedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  updatedBy: cfg.deviceId,
+                  updatedByName: cfg.deviceName,
+                };
+              }
+
+              await localMutex(async () => {
+                const trashPath = fs.existsSync(paths.conversationDb(cid))
+                  ? moveConversationToTrash(agyDataDir, cid, getTrashDir(), 'pre-apply')
+                  : null;
+                const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
+                writeJournal(syncDataDir, cid, {
+                  op: 'apply',
+                  remoteIdx: finalRemote,
+                  stagedBundlePath: journalBundle,
+                  bundleSha256: remoteIdx.bundleSha256,
+                  overrideAnnotations: overrideAnn,
+                  trashPath,
+                });
+                const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, finalRemote, cfg, pathCtx, {
+                  overrideAnnotations: overrideAnn,
+                  backupLocalTrash: false,
+                  precomputedTrashPath: trashPath,
+                });
+                if (!applied.applied) {
+                  await saveToStaging(cid, finalRemote, bundlePath, applied.reason);
+                  clearJournal(syncDataDir, cid);
+                  removeFileQuiet(journalBundle);
+                  removeDirQuiet(trashPath);
+                  report.staged++;
+                  report.actions.push({ conversationId: cid, action: 'staged-locked', reason: applied.reason });
+                  return;
+                }
+                applySucceeded = true;
+                removeStagedEntry(cid);
+                const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
+                recordBaseState(state, cid, newFp, finalRemote);
+                saveSyncState(state);
+                clearJournal(syncDataDir, cid);
+                removeFileQuiet(journalBundle);
+                removeDirQuiet(trashPath);
+                report.pulled++;
+                report.actions.push({ conversationId: cid, action: 'pulled-ff', title: remoteIdx.title, rev: finalRemote.rev });
+              });
+            } finally {
+              removeDirQuiet(dlDir);
+            }
 
             if (applySucceeded && pushMergedMeta && mode !== 'pull') {
               await transport.writeJsonAtomicAsync(`index/${cid}.json`, finalRemote);
@@ -1099,117 +1148,125 @@ export async function runSync(opts = {}) {
           const busy = forceApply ? { busy: false } : await isConversationBusyLocally(cid, localConv.dbPath, cfg.walQuietSec);
           if (winner === 'remote' && busy.busy) {
             const dlDir = path.join(tempDir, `dl-${cid}`);
-            const { bundlePath } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
-            await localMutex(async () => {
-              saveToStaging(cid, remoteIdx, bundlePath, `conflict-winner-busy:${busy.reason}`);
-              report.staged++;
-              report.conflicts++;
-              report.actions.push({ conversationId: cid, action: 'conflict-staged-busy', winner, reason: busy.reason });
-            });
+            try {
+              const { bundlePath } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
+              await localMutex(async () => {
+                await saveToStaging(cid, remoteIdx, bundlePath, `conflict-winner-busy:${busy.reason}`);
+                report.staged++;
+                report.conflicts++;
+                report.actions.push({ conversationId: cid, action: 'conflict-staged-busy', winner, reason: busy.reason });
+              });
+            } finally {
+              removeDirQuiet(dlDir);
+            }
             return;
           }
 
           const dlDir = path.join(tempDir, `dl-${cid}`);
-          const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
-
           let conflictForkInfo;
           let trashPath = null;
           let forkFp = null;
 
-          if (winner === 'local') {
-            const remSummaryPath = path.join(extractDir, 'meta', 'summary.json');
-            const remSummaryRow = fs.existsSync(remSummaryPath) ? JSON.parse(fs.readFileSync(remSummaryPath, 'utf8')) : null;
-            const canonUris = remoteIdx.canonicalWorkspaceUris || remSummaryRow?.canonical_workspace_uris || [];
-            if (remSummaryRow && canonUris.length) {
-              remSummaryRow.workspace_uris = materializeWorkspaceUris(canonUris, pathCtx);
-            }
-            const remRawPb = remSummaryRow?.raw_summary_canonical_b64
-              ? Buffer.from(remSummaryRow.raw_summary_canonical_b64, 'base64')
-              : (fs.existsSync(path.join(extractDir, 'meta', 'raw_summary.pb'))
-                ? fs.readFileSync(path.join(extractDir, 'meta', 'raw_summary.pb'))
-                : null);
+          try {
+            const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
 
-            const uriRewriter = buildUriRewriterToLocal(canonUris, [], pathCtx);
-            await localMutex(async () => {
-              writeJournal(syncDataDir, cid, { op: 'conflict-fork', winner: 'local' });
-              conflictForkInfo = await cloneAsConflictCopy(agyDataDir, {
-                sourceDbPath: path.join(extractDir, 'db', 'conversation.db'),
-                sourceBrainDir: path.join(extractDir, 'brain'),
-                sourceAnnPath: path.join(extractDir, 'meta', 'annotation.pbtxt'),
-                sourceChapterPath: path.join(extractDir, 'meta', 'chapter_title.pb'),
-                sourceSummaryRow: remSummaryRow,
-                sourceRawSummaryBytes: remRawPb,
-                conflictDeviceName: remoteIdx.updatedByName || remoteIdx.updatedBy || 'remote',
-                uriRewriter,
-                projectId: mapProjectId(remoteIdx.projectId || remSummaryRow?.project_id || '', cfg) || undefined,
-              });
-              forkFp = await computeConversationFingerprint(agyDataDir, conflictForkInfo.conversationId, {
-                profile: cfg.profile,
-                maxBrainFileMb: cfg.maxBrainFileMb,
-                pathMapperCtx: pathCtx,
-              });
-              writeJournal(syncDataDir, cid, { op: 'conflict-fork', winner: 'local', forkCid: conflictForkInfo.conversationId });
-            });
-
-            const pushedWinner = await pushLocalConversation(transport, agyDataDir, cid, localFp, remoteIdx, cfg, pathCtx, tempDir);
-            const pushedFork = await pushLocalConversation(transport, agyDataDir, conflictForkInfo.conversationId, forkFp, null, cfg, pathCtx, tempDir);
-            await localMutex(async () => {
-              recordBaseState(state, cid, localFp, pushedWinner.indexDoc);
-              recordBaseState(state, conflictForkInfo.conversationId, forkFp, pushedFork.indexDoc);
-              saveSyncState(state);
-              clearJournal(syncDataDir, cid);
-            });
-          } else {
-            let journalBundle = null;
-            await localMutex(async () => {
-              trashPath = moveConversationToTrash(agyDataDir, cid, getTrashDir(), 'conflict-local');
-              journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
-              writeJournal(syncDataDir, cid, {
-                op: 'conflict-fork',
-                winner: 'remote',
-                trashPath,
-                stagedBundlePath: journalBundle,
-              });
-              conflictForkInfo = await cloneAsConflictCopy(agyDataDir, {
-                sourceDbPath: localConv.dbPath,
-                sourceBrainDir: localConv.brainDir,
-                sourceAnnPath: paths.annotationPbtxt(cid),
-                sourceChapterPath: paths.chapterTitlePb(cid),
-                sourceSummaryRow: localConv.summary,
-                sourceRawSummaryBytes: localConv.summary?.raw_summary || null,
-                conflictDeviceName: cfg.deviceName,
-              });
-              writeJournal(syncDataDir, cid, {
-                op: 'conflict-fork',
-                winner: 'remote',
-                trashPath,
-                forkCid: conflictForkInfo.conversationId,
-                stagedBundlePath: journalBundle,
-              });
-              const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, {
-                backupLocalTrash: false,
-                precomputedTrashPath: trashPath,
-              });
-              if (!applied.applied) {
-                throw new Error(`Failed applying conflict winner ${cid}: ${applied.reason}`);
+            if (winner === 'local') {
+              const remSummaryPath = path.join(extractDir, 'meta', 'summary.json');
+              const remSummaryRow = fs.existsSync(remSummaryPath) ? JSON.parse(fs.readFileSync(remSummaryPath, 'utf8')) : null;
+              const canonUris = remoteIdx.canonicalWorkspaceUris || remSummaryRow?.canonical_workspace_uris || [];
+              if (remSummaryRow && canonUris.length) {
+                remSummaryRow.workspace_uris = materializeWorkspaceUris(canonUris, pathCtx);
               }
-              const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
-              forkFp = await computeConversationFingerprint(agyDataDir, conflictForkInfo.conversationId, {
-                profile: cfg.profile,
-                maxBrainFileMb: cfg.maxBrainFileMb,
-                pathMapperCtx: pathCtx,
-              });
-              recordBaseState(state, cid, newFp, remoteIdx);
-              saveSyncState(state);
-              clearJournal(syncDataDir, cid);
-              removeFileQuiet(journalBundle);
-            });
+              const remRawPb = remSummaryRow?.raw_summary_canonical_b64
+                ? Buffer.from(remSummaryRow.raw_summary_canonical_b64, 'base64')
+                : (fs.existsSync(path.join(extractDir, 'meta', 'raw_summary.pb'))
+                  ? fs.readFileSync(path.join(extractDir, 'meta', 'raw_summary.pb'))
+                  : null);
 
-            const pushedFork = await pushLocalConversation(transport, agyDataDir, conflictForkInfo.conversationId, forkFp, null, cfg, pathCtx, tempDir);
-            await localMutex(async () => {
-              recordBaseState(state, conflictForkInfo.conversationId, forkFp, pushedFork.indexDoc);
-              saveSyncState(state);
-            });
+              const uriRewriter = buildUriRewriterToLocal(canonUris, [], pathCtx);
+              await localMutex(async () => {
+                writeJournal(syncDataDir, cid, { op: 'conflict-fork', winner: 'local' });
+                conflictForkInfo = await cloneAsConflictCopy(agyDataDir, {
+                  sourceDbPath: path.join(extractDir, 'db', 'conversation.db'),
+                  sourceBrainDir: path.join(extractDir, 'brain'),
+                  sourceAnnPath: path.join(extractDir, 'meta', 'annotation.pbtxt'),
+                  sourceChapterPath: path.join(extractDir, 'meta', 'chapter_title.pb'),
+                  sourceSummaryRow: remSummaryRow,
+                  sourceRawSummaryBytes: remRawPb,
+                  conflictDeviceName: remoteIdx.updatedByName || remoteIdx.updatedBy || 'remote',
+                  uriRewriter,
+                  projectId: mapProjectId(remoteIdx.projectId || remSummaryRow?.project_id || '', cfg) || undefined,
+                });
+                forkFp = await computeConversationFingerprint(agyDataDir, conflictForkInfo.conversationId, {
+                  profile: cfg.profile,
+                  maxBrainFileMb: cfg.maxBrainFileMb,
+                  pathMapperCtx: pathCtx,
+                });
+                writeJournal(syncDataDir, cid, { op: 'conflict-fork', winner: 'local', forkCid: conflictForkInfo.conversationId });
+              });
+
+              const pushedWinner = await pushLocalConversation(transport, agyDataDir, cid, localFp, remoteIdx, cfg, pathCtx, tempDir);
+              const pushedFork = await pushLocalConversation(transport, agyDataDir, conflictForkInfo.conversationId, forkFp, null, cfg, pathCtx, tempDir);
+              await localMutex(async () => {
+                recordBaseState(state, cid, localFp, pushedWinner.indexDoc);
+                recordBaseState(state, conflictForkInfo.conversationId, forkFp, pushedFork.indexDoc);
+                saveSyncState(state);
+                clearJournal(syncDataDir, cid);
+              });
+            } else {
+              let journalBundle = null;
+              await localMutex(async () => {
+                trashPath = moveConversationToTrash(agyDataDir, cid, getTrashDir(), 'conflict-local');
+                journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
+                writeJournal(syncDataDir, cid, {
+                  op: 'conflict-fork',
+                  winner: 'remote',
+                  trashPath,
+                  stagedBundlePath: journalBundle,
+                });
+                conflictForkInfo = await cloneAsConflictCopy(agyDataDir, {
+                  sourceDbPath: localConv.dbPath,
+                  sourceBrainDir: localConv.brainDir,
+                  sourceAnnPath: paths.annotationPbtxt(cid),
+                  sourceChapterPath: paths.chapterTitlePb(cid),
+                  sourceSummaryRow: localConv.summary,
+                  sourceRawSummaryBytes: localConv.summary?.raw_summary || null,
+                  conflictDeviceName: cfg.deviceName,
+                });
+                writeJournal(syncDataDir, cid, {
+                  op: 'conflict-fork',
+                  winner: 'remote',
+                  trashPath,
+                  forkCid: conflictForkInfo.conversationId,
+                  stagedBundlePath: journalBundle,
+                });
+                const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, {
+                  backupLocalTrash: false,
+                  precomputedTrashPath: trashPath,
+                });
+                if (!applied.applied) {
+                  throw new Error(`Failed applying conflict winner ${cid}: ${applied.reason}`);
+                }
+                const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
+                forkFp = await computeConversationFingerprint(agyDataDir, conflictForkInfo.conversationId, {
+                  profile: cfg.profile,
+                  maxBrainFileMb: cfg.maxBrainFileMb,
+                  pathMapperCtx: pathCtx,
+                });
+                recordBaseState(state, cid, newFp, remoteIdx);
+                saveSyncState(state);
+                clearJournal(syncDataDir, cid);
+                removeFileQuiet(journalBundle);
+              });
+
+              const pushedFork = await pushLocalConversation(transport, agyDataDir, conflictForkInfo.conversationId, forkFp, null, cfg, pathCtx, tempDir);
+              await localMutex(async () => {
+                recordBaseState(state, conflictForkInfo.conversationId, forkFp, pushedFork.indexDoc);
+                saveSyncState(state);
+              });
+            }
+          } finally {
+            removeDirQuiet(dlDir);
           }
 
           const conflictRecord = {
@@ -1250,7 +1307,7 @@ export async function runSync(opts = {}) {
       if (!dryRun) {
         if (!report.interrupted) {
           state.lastSyncAt = new Date().toISOString();
-          pruneExpiredTrash(cfg.trashRetentionDays);
+          pruneExpiredTrash(cfg.trashRetentionDays, cfg.maxTrashMb);
         }
         saveSyncState(state);
       }
@@ -1297,7 +1354,7 @@ export async function applyStaged(opts = {}) {
         continue;
       }
       const extractDir = path.join(tempDir, 'extracted');
-      extractTarGz(bundlePath, extractDir);
+      await extractTarGzStream(bundlePath, extractDir);
 
       const trashPath = fs.existsSync(paths.conversationDb(cid))
         ? moveConversationToTrash(agyDataDir, cid, getTrashDir(), 'pre-apply')
@@ -1335,6 +1392,7 @@ export async function applyStaged(opts = {}) {
       if (!applied.applied) {
         clearJournal(syncDataDir, cid);
         removeFileQuiet(journalBundle);
+        if (!forkInfo) removeDirQuiet(trashPath);
         results.push({ conversationId: cid, action: 'still-locked', reason: applied.reason });
         continue;
       }
@@ -1349,6 +1407,7 @@ export async function applyStaged(opts = {}) {
       saveSyncState(state);
       clearJournal(syncDataDir, cid);
       removeFileQuiet(journalBundle);
+      if (!forkInfo) removeDirQuiet(trashPath);
       results.push({ conversationId: cid, action: 'applied', forkConversationId: forkInfo?.conversationId || null });
     } catch (err) {
       results.push({ conversationId: cid, action: 'error', error: err.message });

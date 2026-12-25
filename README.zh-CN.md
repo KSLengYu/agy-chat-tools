@@ -4,8 +4,8 @@
 
 两个独立的 Antigravity 插件，给需要用 `rclone` 做聊天记录单向网盘备份或多机双向同步的用户使用，支持 macOS、Windows 和 Linux。
 
-- `agy-chat-backup`（**v0.2.0**）：单向增量备份、快照浏览、时间点或单会话还原（覆盖前自动保存回滚副本）以及导出 Markdown。
-- `agy-chat-sync`（**v0.2.0**）：双端或多端双向同步，含三方冲突检测、冲突自动分叉（`[冲突副本 - 设备名]`）、删除墓碑（删除后再编辑会保留）、活跃会话暂存队列、软租约与跨系统路径映射。
+- `agy-chat-backup`（**v0.2.1**）：单向增量备份、快照浏览、时间点或单会话还原（覆盖前自动保存回滚副本）以及导出 Markdown。
+- `agy-chat-sync`（**v0.2.1**）：双端或多端双向同步，含三方冲突检测、冲突自动分叉（`[冲突副本 - 设备名]`）、删除墓碑（删除后再编辑会保留）、活跃会话暂存队列、软租约与跨系统路径映射。
 
 共用逻辑放在 `shared/`，由 **scripts/sync-shared.mjs** 复制进各自插件的 `lib/core/`。安装后两个插件互不依赖，也不需要 `node_modules/`。
 
@@ -79,6 +79,7 @@ Windows PowerShell 把 `~/.gemini/config/plugins/` 换成 `$HOME\.gemini\config\
 - 两台 Mac 实测：154 个会话（`core` 档压缩后约 914 MB）首次拉取到第二台机器耗时 2 分 19 秒，稳态增量扫描 24-35 秒。
 - 两个插件每处理完一条会话就原子保存 **backup-state.json** 或 **sync-state.json**，收到 `SIGTERM` / `SIGINT` 后优雅退出，下次启动直接续传剩余会话。
 - `agy-chat-sync` 在替换、删除或冲突克隆本地库前先写 `journal/<uuid>.json` 意图日志；中途断电后下次运行会自动回滚或补完，并清理 `tmp/` 残留。
+- 打包与解压改为流式 zlib 读写（170 个会话实测峰值 footprint 135-165 MB），`sync-trash` 默认保留 7 天并受 512 MB 上限约束；任务锁带 15 秒心跳与 token 归属校验，后台任务运行时侧边栏自动接入进度（CLI 支持 `check-update` 与 `unlock`）。
 
 ## 测试
 
@@ -87,7 +88,7 @@ npm run sync-shared:check
 npm test
 ```
 
-14 项测试都在临时目录运行，不改动 `~/.gemini/antigravity/`。修改 `shared/` 或 `ui-src/` 后请运行 **npm run sync-shared && npm run build-ui**。
+23 项测试都在临时目录运行，不改动 `~/.gemini/antigravity/`。修改 `shared/` 或 `ui-src/` 后请运行 **npm run sync-shared && npm run build-ui**。
 
 ## 局限
 

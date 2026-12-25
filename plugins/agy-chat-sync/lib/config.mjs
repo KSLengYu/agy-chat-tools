@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getPluginDataDir } from './core/agy-paths.mjs';
+import { acquireJobLock, forceClearLock, getActiveLock } from './core/job-lock.mjs';
 
 export const PLUGIN_NAME = 'agy-chat-sync';
 
@@ -53,7 +54,8 @@ export function defaultConfig() {
     projectIdMap: {},
     leaseTtlSec: 120,
     walQuietSec: 15,
-    trashRetentionDays: 30,
+    trashRetentionDays: 7,
+    maxTrashMb: 512,
     autoHook: false,
     hookMinIntervalMin: 5,
     concurrency: 4,
@@ -87,59 +89,19 @@ export function saveConfig(cfg) {
   return p;
 }
 
-function isPidAlive(pid) {
-  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+export function acquireLock(opts = {}) {
+  const normalized = typeof opts === 'number' ? { maxAgeMs: opts } : (opts || {});
+  return acquireJobLock(getLockPath(), { label: 'sync', ...normalized });
 }
 
-export function acquireLock(staleMs = 30 * 60 * 1000) {
-  const lockPath = getLockPath();
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const tryOpen = () => {
-    const fd = fs.openSync(lockPath, 'wx');
-    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), 'utf8');
-    fs.closeSync(fd);
-    return () => {
-      try {
-        if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
-      } catch {
-        // ignore
-      }
-    };
-  };
-
-  try {
-    return tryOpen();
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-    try {
-      const info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      const age = Date.now() - Date.parse(info.startedAt || 0);
-      if (!isPidAlive(info.pid) || age > staleMs) {
-        fs.unlinkSync(lockPath);
-        return tryOpen();
-      }
-    } catch {
-      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
-      return tryOpen();
-    }
-    throw new Error(`Another sync job is already running (lock: ${lockPath}).`);
-  }
+export function getActiveLockInfo(opts = {}) {
+  return getActiveLock(getLockPath(), opts);
 }
 
-export function isLockActive(staleMs = 30 * 60 * 1000) {
-  const lockPath = getLockPath();
-  if (!fs.existsSync(lockPath)) return false;
-  try {
-    const info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    const age = Date.now() - Date.parse(info.startedAt || 0);
-    return isPidAlive(info.pid) && age <= staleMs;
-  } catch {
-    return false;
-  }
+export function isLockActive(opts = {}) {
+  return Boolean(getActiveLockInfo(opts));
+}
+
+export function clearSyncLock(opts = {}) {
+  return forceClearLock(getLockPath(), opts);
 }

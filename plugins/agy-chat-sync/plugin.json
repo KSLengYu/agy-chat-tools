@@ -1,7 +1,7 @@
 {
   "name": "agy-chat-sync",
   "displayName": "AGY Chat Sync",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "logo": "assets/logo.svg",
   "description": "Two-way multi-device conversation sync for Antigravity with a native Chat Sync sidebar UI, 3-way conflict detection, fork-on-conflict, tombstones, write-ahead intent journals, offline peek, and path mapping.",
   "suggestedPrompts": [

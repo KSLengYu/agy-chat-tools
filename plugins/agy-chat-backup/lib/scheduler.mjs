@@ -43,6 +43,8 @@ export function buildMacPlist(cliPath, intervalSec = 3600) {
     <string>${xmlEscape(cliPath)}</string>
     <string>backup</string>
     <string>--quiet</string>
+    <string>--source</string>
+    <string>schedule</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -65,7 +67,7 @@ export function buildMacPlist(cliPath, intervalSec = 3600) {
 export function buildWindowsTaskInfo(cliPath, intervalMin = 60) {
   const mins = Math.max(5, Math.floor(intervalMin));
   const nodeBin = process.execPath;
-  const cmd = `schtasks /Create /TN "${WIN_TASK}" /SC MINUTE /MO ${mins} /TR "\\"${nodeBin}\\" \\"${cliPath}\\" backup --quiet" /F`;
+  const cmd = `schtasks /Create /TN "${WIN_TASK}" /SC MINUTE /MO ${mins} /TR "\\"${nodeBin}\\" \\"${cliPath}\\" backup --quiet --source schedule" /F`;
   const xml = `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
@@ -84,7 +86,7 @@ export function buildWindowsTaskInfo(cliPath, intervalMin = 60) {
   <Actions Context="Author">
     <Exec>
       <Command>${xmlEscape(nodeBin)}</Command>
-      <Arguments>"${xmlEscape(cliPath)}" backup --quiet</Arguments>
+      <Arguments>"${xmlEscape(cliPath)}" backup --quiet --source schedule</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -100,7 +102,7 @@ Description=Antigravity Chat Backup
 
 [Service]
 Type=oneshot
-ExecStart=${nodeBin} "${cliPath}" backup --quiet
+ExecStart=${nodeBin} "${cliPath}" backup --quiet --source schedule
 `;
   const timer = `[Unit]
 Description=Periodic Antigravity Chat Backup

@@ -1,17 +1,20 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAgyDataDir, getPlatformKind } from '../lib/core/agy-paths.mjs';
 import { listAllLocalConversations } from '../lib/core/local-index.mjs';
 import { discoverGitRemotes } from '../lib/core/path-mapper.mjs';
 import { createTransport, findRcloneBinary, isLocalRemoteSpec } from '../lib/core/rclone-transport.mjs';
 import { getSqliteAvailability } from '../lib/core/sqlite-backup.mjs';
-import { getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
+import { checkForUpdates, readInstalledVersion } from '../lib/core/update-checker.mjs';
+import { clearSyncLock, getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
 import { getScheduleStatus, installSchedule, uninstallSchedule } from '../lib/scheduler.mjs';
 import { getPendingJournals, listStagedEntries, loadConflicts, loadSyncState } from '../lib/state-store.mjs';
 import { applyStaged, peekConversation, runSync } from '../lib/sync-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
+const PLUGIN_ROOT = path.resolve(path.dirname(__filename), '..');
 
 function parseArgs(argv) {
   const flags = {};
@@ -62,6 +65,8 @@ async function main() {
       '  peek --id <uuid> [--tail 20] [--json]',
       '  map-path (list | set <key> <localPath> | remove <key> | add-git-root <dir> | discover) [--json]',
       '  schedule (install|uninstall|status) [--interval-min 15] [--dry-run] [--json]',
+      '  check-update [--cached] [--repo <owner/name>] [--json]',
+      '  unlock [--force] [--json]',
     ].join('\n'));
     return;
   }
@@ -97,6 +102,7 @@ async function main() {
     const pendingJournals = getPendingJournals();
     const localConvs = await listAllLocalConversations(getAgyDataDir());
     const data = {
+      version: readInstalledVersion(PLUGIN_ROOT),
       configPath: getConfigPath(),
       configured: Boolean(cfg.remote),
       remote: cfg.remote,
@@ -144,6 +150,7 @@ async function main() {
       && (!cfg.remote || isLocalRemoteSpec(cfg.remote) || rclone.found);
     const data = {
       ok,
+      version: readInstalledVersion(PLUGIN_ROOT),
       platform: getPlatformKind(),
       nodeVersion: process.version,
       deviceId: cfg.deviceId,
@@ -170,14 +177,21 @@ async function main() {
 
   if (cmd === 'sync' || cmd === 'push' || cmd === 'pull') {
     const onlyIds = flags.only ? String(flags.only).split(',').map((s) => s.trim()).filter(Boolean) : undefined;
-    const res = await runSync({
-      mode: cmd,
-      remote: flags.remote ? String(flags.remote) : undefined,
-      concurrency: flags.concurrency !== undefined ? Number(flags.concurrency) : undefined,
-      dryRun: Boolean(flags['dry-run']),
-      forceApply: Boolean(flags['force-apply']),
-      onlyIds,
-    });
+    let res;
+    try {
+      res = await runSync({
+        mode: cmd,
+        remote: flags.remote ? String(flags.remote) : undefined,
+        concurrency: flags.concurrency !== undefined ? Number(flags.concurrency) : undefined,
+        dryRun: Boolean(flags['dry-run']),
+        forceApply: Boolean(flags['force-apply']),
+        onlyIds,
+        source: flags.source ? String(flags.source) : (quiet ? 'schedule' : 'cli'),
+      });
+    } catch (err) {
+      if (err?.code === 'LOCK_HELD' && quiet) return;
+      throw err;
+    }
     if (!quiet) {
       output(res, asJson, [
         `${res.dryRun ? '[DRY-RUN] ' : ''}${res.interrupted ? '[INTERRUPTED] ' : ''}Sync (${res.mode}, c=${res.concurrency}) finished: pushed=${res.pushed} pulled=${res.pulled} mergedMeta=${res.mergedMeta} conflicts=${res.conflicts} staged=${res.staged} busy=${res.skippedBusy} deletedLocal=${res.deletedLocal} deletedRemote=${res.deletedRemote} revived=${res.revived} recovered=${res.recovered.length} unchanged=${res.unchanged} errors=${res.errors.length}`,
@@ -282,6 +296,34 @@ async function main() {
     }
     const res = getScheduleStatus();
     output(res, asJson, [JSON.stringify(res, null, 2)]);
+    return;
+  }
+
+  if (cmd === 'check-update') {
+    const res = await checkForUpdates({
+      pluginName: 'agy-chat-sync',
+      pluginRootDir: PLUGIN_ROOT,
+      force: !flags.cached,
+      repo: flags.repo ? String(flags.repo) : undefined,
+    });
+    output(res, asJson, res.ok ? [
+      `agy-chat-sync current=v${res.currentVersion} latest=v${res.latestVersion} source=${res.source}${res.fromCache ? ' (cached)' : ''}`,
+      res.hasUpdate ? `  Update available: ${res.releaseUrl}` : '  Up to date.',
+      res.hasUpdate ? `  Run: ${res.updateCommand}` : '',
+    ].filter(Boolean) : [
+      `Update check failed (current=v${res.currentVersion}): ${res.error}`,
+    ]);
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'unlock') {
+    const res = clearSyncLock({ killIfAlive: Boolean(flags.force) });
+    output(res, asJson, [
+      res.cleared
+        ? `Cleared sync lock (wasStale=${Boolean(res.wasStale)}${res.killedPid ? `, killedPid=${res.killedPid}` : ''}).`
+        : `Lock not cleared: ${res.reason}`,
+    ]);
     return;
   }
 

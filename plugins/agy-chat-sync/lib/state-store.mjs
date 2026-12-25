@@ -79,21 +79,81 @@ export function getPendingJournals() {
   return listJournals(getSyncDataDir());
 }
 
-export function pruneExpiredTrash(retentionDays = 30) {
+function dirSizeBytes(targetPath) {
+  let total = 0;
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (!st.isDirectory()) return st.size;
+    for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+      const child = path.join(targetPath, entry.name);
+      if (entry.isDirectory()) total += dirSizeBytes(child);
+      else if (entry.isFile()) total += fs.lstatSync(child).size;
+    }
+  } catch {
+    // ignore vanished entries
+  }
+  return total;
+}
+
+export function pruneExpiredTrash(retentionDays = 7, maxTrashMb = 512, protectedPaths = null) {
   const root = getTrashDir();
-  if (!fs.existsSync(root) || retentionDays <= 0) return 0;
-  const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+  if (!fs.existsSync(root)) return 0;
+
+  const protectedSet = new Set();
+  if (protectedPaths) {
+    for (const p of protectedPaths) {
+      if (p) protectedSet.add(path.resolve(p));
+    }
+  }
+  for (const j of getPendingJournals()) {
+    if (j.trashPath) protectedSet.add(path.resolve(j.trashPath));
+  }
+
+  const hasAgeLimit = Number(retentionDays) > 0;
+  const cutoffMs = hasAgeLimit ? Date.now() - Number(retentionDays) * 24 * 60 * 60 * 1000 : 0;
+  const maxBytes = Number(maxTrashMb) > 0 ? Number(maxTrashMb) * 1024 * 1024 : Infinity;
   let removed = 0;
+  const remaining = [];
+
   for (const name of fs.readdirSync(root)) {
-    const full = path.join(root, name);
+    const full = path.resolve(root, name);
+    let st;
     try {
-      const st = fs.statSync(full);
-      if (st.mtimeMs < cutoffMs) {
+      st = fs.statSync(full);
+    } catch {
+      continue;
+    }
+    if (hasAgeLimit && st.mtimeMs < cutoffMs && !protectedSet.has(full)) {
+      try {
         fs.rmSync(full, { recursive: true, force: true });
         removed++;
+        continue;
+      } catch {
+        // fall through to size accounting
       }
-    } catch {
-      // ignore
+    }
+    remaining.push({ full, mtimeMs: st.mtimeMs, protected: protectedSet.has(full) });
+  }
+
+  if (Number.isFinite(maxBytes)) {
+    let totalBytes = 0;
+    for (const item of remaining) {
+      item.sizeBytes = dirSizeBytes(item.full);
+      totalBytes += item.sizeBytes;
+    }
+    if (totalBytes > maxBytes) {
+      remaining.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const item of remaining) {
+        if (totalBytes <= maxBytes) break;
+        if (item.protected) continue;
+        try {
+          fs.rmSync(item.full, { recursive: true, force: true });
+          totalBytes -= item.sizeBytes;
+          removed++;
+        } catch {
+          // ignore
+        }
+      }
     }
   }
   return removed;

@@ -9,13 +9,16 @@ import { createMcpStdioServer, loadAppHtmlWithEnvFallback } from '../lib/core/mc
 import { discoverGitRemotes } from '../lib/core/path-mapper.mjs';
 import { createTransport, findRcloneBinary, isLocalRemoteSpec } from '../lib/core/rclone-transport.mjs';
 import { getSqliteAvailability } from '../lib/core/sqlite-backup.mjs';
-import { getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
+import { checkForUpdates, readCachedUpdateInfo, readInstalledVersion } from '../lib/core/update-checker.mjs';
+import { clearSyncLock, getActiveLockInfo, getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
 import { getScheduleStatus, installSchedule, uninstallSchedule } from '../lib/scheduler.mjs';
 import { getPendingJournals, listStagedEntries, loadConflicts, loadSyncState } from '../lib/state-store.mjs';
 import { applyStaged, peekConversation, runSync } from '../lib/sync-engine.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+const CURRENT_VERSION = readInstalledVersion(PLUGIN_ROOT);
 const CLI_PATH = path.join(__dirname, 'cli.mjs');
 const BUNDLED_HTML = path.join(__dirname, '..', 'ui', 'app.html');
 const APP_URI = 'ui://agy-chat-sync/app.html';
@@ -23,6 +26,23 @@ const APP_ONLY = { ui: { visibility: ['app'] } };
 
 const jobs = new Map();
 let activeJobId = null;
+let activeAbortController = null;
+
+function buildExternalJob(lock, id = 'external') {
+  return {
+    id,
+    external: true,
+    mode: lock.mode || 'sync',
+    source: lock.source || 'background',
+    pid: lock.pid || null,
+    running: true,
+    startedAt: lock.startedAt || null,
+    updatedAt: lock.updatedAt || lock.startedAt || null,
+    finishedAt: null,
+    result: null,
+    error: null,
+  };
+}
 
 async function buildDoctorData() {
   const cfg = loadConfig();
@@ -79,8 +99,16 @@ async function buildDashboardState() {
     }
   }
 
-  const activeJob = activeJobId ? jobs.get(activeJobId) : null;
+  const memJob = activeJobId ? jobs.get(activeJobId) : null;
+  let activeJob = memJob ? { ...memJob } : null;
+  if (!activeJob || !activeJob.running || activeJob.attachedExternal) {
+    const extLock = getActiveLockInfo();
+    if (extLock) activeJob = buildExternalJob(extLock, memJob?.attachedExternal ? memJob.id : 'external');
+    else if (memJob?.attachedExternal) activeJob = null;
+  }
   return {
+    version: CURRENT_VERSION,
+    updateInfo: readCachedUpdateInfo('agy-chat-sync', CURRENT_VERSION),
     configPath: getConfigPath(),
     configured: Boolean(cfg.remote),
     config: cfg,
@@ -105,7 +133,7 @@ async function buildDashboardState() {
 
 const server = createMcpStdioServer({
   name: 'agy-chat-sync',
-  version: '0.2.0',
+  version: CURRENT_VERSION,
   resources: [
     {
       uri: APP_URI,
@@ -161,28 +189,62 @@ const server = createMcpStdioServer({
       },
       _meta: APP_ONLY,
       handler: async (args = {}) => {
-        if (activeJobId && jobs.get(activeJobId)?.running) {
-          throw new Error('A sync job is already running.');
+        const memJob = activeJobId ? jobs.get(activeJobId) : null;
+        if (memJob?.running && !memJob.attachedExternal) {
+          return { jobId: activeJobId, startedAt: memJob.startedAt, running: true, attached: true, external: false, source: 'mcp-ui' };
+        }
+        if (!args.dryRun) {
+          const extLock = getActiveLockInfo();
+          if (extLock) {
+            return {
+              jobId: 'external',
+              startedAt: extLock.startedAt,
+              running: true,
+              attached: true,
+              external: true,
+              source: extLock.source || 'background',
+              pid: extLock.pid || null,
+            };
+          }
         }
         const mode = args.mode || 'sync';
         const jobId = crypto.randomUUID();
-        const job = { id: jobId, mode: args.dryRun ? 'dry-run' : mode, running: true, startedAt: new Date().toISOString(), finishedAt: null, result: null, error: null };
+        const ac = new AbortController();
+        activeAbortController = ac;
+        const job = { id: jobId, mode: args.dryRun ? 'dry-run' : mode, external: false, attachedExternal: false, source: 'mcp-ui', running: true, startedAt: new Date().toISOString(), finishedAt: null, result: null, error: null };
         jobs.set(jobId, job);
+        while (jobs.size > 10) {
+          const oldest = jobs.keys().next().value;
+          if (oldest === jobId) break;
+          jobs.delete(oldest);
+        }
         activeJobId = jobId;
         runSync({
           mode,
           dryRun: Boolean(args.dryRun),
           onlyIds: Array.isArray(args.onlyIds) ? args.onlyIds : undefined,
+          source: 'mcp-ui',
+          abortSignal: ac.signal,
         }).then((result) => {
           job.running = false;
           job.finishedAt = new Date().toISOString();
           job.result = result;
         }).catch((err) => {
+          if (err?.code === 'LOCK_HELD') {
+            job.attachedExternal = true;
+            job.external = true;
+            job.source = err.lockInfo?.source || 'background';
+            job.pid = err.lockInfo?.pid || null;
+            job.error = null;
+            return;
+          }
           job.running = false;
           job.finishedAt = new Date().toISOString();
           job.error = err?.message || String(err);
+        }).finally(() => {
+          if (activeAbortController === ac) activeAbortController = null;
         });
-        return { jobId, startedAt: job.startedAt, running: true };
+        return { jobId, startedAt: job.startedAt, running: true, attached: false, external: false, source: 'mcp-ui' };
       },
     },
     {
@@ -193,9 +255,42 @@ const server = createMcpStdioServer({
       _meta: APP_ONLY,
       handler: async (args = {}) => {
         const id = args.jobId || activeJobId;
-        const job = id ? jobs.get(id) : null;
-        if (!job) return { running: false, id: null, result: null, error: null };
+        const job = id && id !== 'external' ? jobs.get(id) : null;
+        if (id === 'external' || job?.attachedExternal) {
+          const extLock = getActiveLockInfo();
+          if (extLock) return buildExternalJob(extLock, id || 'external');
+          if (job) {
+            job.running = false;
+            job.finishedAt = job.finishedAt || new Date().toISOString();
+          }
+          return { id: id || 'external', external: true, running: false, finishedAt: job?.finishedAt || new Date().toISOString(), result: null, error: null };
+        }
+        if (!job) {
+          const extLock = getActiveLockInfo();
+          if (extLock) return buildExternalJob(extLock, 'external');
+          return { running: false, id: null, result: null, error: null };
+        }
         return { ...job };
+      },
+    },
+    {
+      name: 'sync_clear_lock',
+      title: 'Stop active sync or clear stale lock',
+      description: 'Abort an in-process sync job or release a stale/stuck sync.lock.',
+      inputSchema: { type: 'object', properties: { force: { type: 'boolean' } } },
+      _meta: APP_ONLY,
+      handler: async (args = {}) => {
+        const memJob = activeJobId ? jobs.get(activeJobId) : null;
+        if (memJob?.running && !memJob.attachedExternal && activeAbortController) {
+          activeAbortController.abort();
+          return { ok: true, action: 'abort-requested' };
+        }
+        const res = clearSyncLock({ killIfAlive: Boolean(args.force) });
+        if (res.cleared && memJob?.attachedExternal) {
+          memJob.running = false;
+          memJob.finishedAt = new Date().toISOString();
+        }
+        return { ok: true, ...res };
       },
     },
     {
@@ -326,7 +421,7 @@ const server = createMcpStdioServer({
       _meta: APP_ONLY,
       handler: async (args = {}) => {
         const cfg = loadConfig();
-        const allowed = ['remote', 'deviceName', 'profile', 'concurrency', 'walQuietSec', 'trashRetentionDays', 'autoHook', 'hookMinIntervalMin'];
+        const allowed = ['remote', 'deviceName', 'profile', 'concurrency', 'walQuietSec', 'trashRetentionDays', 'maxTrashMb', 'autoHook', 'hookMinIntervalMin'];
         for (const key of allowed) {
           if (args[key] !== undefined) cfg[key] = args[key];
         }
@@ -357,6 +452,24 @@ const server = createMcpStdioServer({
         }
         return getScheduleStatus();
       },
+    },
+    {
+      name: 'sync_check_update',
+      title: 'Check for plugin updates',
+      description: 'Check GitHub for a newer version of agy-chat-sync.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          force: { type: 'boolean' },
+        },
+      },
+      _meta: APP_ONLY,
+      handler: async (args = {}) => checkForUpdates({
+        pluginName: 'agy-chat-sync',
+        pluginRootDir: PLUGIN_ROOT,
+        currentVersion: CURRENT_VERSION,
+        force: Boolean(args.force),
+      }),
     },
   ],
 });

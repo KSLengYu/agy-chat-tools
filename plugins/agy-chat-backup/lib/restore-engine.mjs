@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getAgyDataDir, getAgyPaths } from './core/agy-paths.mjs';
-import { extractTarGz, sha256FileSync } from './core/archive-bundle.mjs';
+import { extractTarGzStream, sha256FileSync } from './core/archive-bundle.mjs';
 import {
   upsertLocalSummaryAndHub,
   writeAnnotationFile,
@@ -36,9 +36,12 @@ export function listRemoteBackups(opts = {}) {
   };
 }
 
-function copyDirRecursive(src, dst) {
+const EPHEMERAL_BRAIN_DIRS = new Set(['scratch', 'browser_sandbox', 'browser_evidence']);
+
+function copyDirRecursive(src, dst, skipTopDirs = null) {
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (skipTopDirs && entry.isDirectory() && skipTopDirs.has(entry.name)) continue;
     const sp = path.join(src, entry.name);
     const dp = path.join(dst, entry.name);
     if (entry.isDirectory()) {
@@ -88,7 +91,7 @@ async function restoreOneVersion(transport, agyDataDir, cid, versionId, { overwr
     }
 
     const extractDir = path.join(tempDir, 'extracted');
-    extractTarGz(bundlePath, extractDir);
+    await extractTarGzStream(bundlePath, extractDir);
 
     const stagedDb = path.join(extractDir, 'db', 'conversation.db');
     const integrity = await verifySqliteIntegrity(stagedDb);
@@ -128,7 +131,10 @@ async function restoreOneVersion(transport, agyDataDir, cid, versionId, { overwr
       fs.mkdirSync(rollbackDir, { recursive: true });
       if (fs.existsSync(targetAnn)) fs.copyFileSync(targetAnn, path.join(rollbackDir, 'annotation.pbtxt'));
       if (fs.existsSync(targetChapter)) fs.copyFileSync(targetChapter, path.join(rollbackDir, 'chapter_title.pb'));
-      if (fs.existsSync(targetBrain)) copyDirRecursive(targetBrain, path.join(rollbackDir, 'brain'));
+      if (fs.existsSync(targetBrain)) {
+        const skipDirs = innerManifest.profile === 'full' ? null : EPHEMERAL_BRAIN_DIRS;
+        copyDirRecursive(targetBrain, path.join(rollbackDir, 'brain'), skipDirs);
+      }
     }
 
     const replaceRes = await replaceIdleSqliteAtomically(stagedDb, targetDb, rollbackDir);

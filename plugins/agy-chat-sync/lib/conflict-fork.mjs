@@ -10,6 +10,15 @@ import {
 import { rewriteRawSummary, rewriteTrajectoryMetadata } from './core/protobuf-wire.mjs';
 import { openSqliteReadWrite, verifySqliteIntegrity } from './core/sqlite-backup.mjs';
 
+const EPHEMERAL_BRAIN_DIRS = new Set([
+  'scratch',
+  'browser_sandbox',
+  'browser_evidence',
+  '.system_generated/tasks',
+  '.system_generated/steps',
+  '.system_generated/messages',
+]);
+
 function copyDirRecursive(src, dst) {
   if (!fs.existsSync(src)) return;
   fs.mkdirSync(dst, { recursive: true });
@@ -21,7 +30,23 @@ function copyDirRecursive(src, dst) {
   }
 }
 
-export function moveConversationToTrash(agyDataDir, cid, trashDir, tag = 'backup') {
+function copyDirRecursiveFiltered(src, dst, skipRelDirs = EPHEMERAL_BRAIN_DIRS, relPrefix = '') {
+  if (!fs.existsSync(src)) return;
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    const sp = path.join(src, entry.name);
+    const dp = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      if (skipRelDirs.has(rel)) continue;
+      copyDirRecursiveFiltered(sp, dp, skipRelDirs, rel);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(sp, dp);
+    }
+  }
+}
+
+export function moveConversationToTrash(agyDataDir, cid, trashDir, tag = 'backup', opts = {}) {
   const paths = getAgyPaths(agyDataDir);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const dest = path.join(trashDir, `${stamp}-${tag}-${cid}`);
@@ -42,7 +67,11 @@ export function moveConversationToTrash(agyDataDir, cid, trashDir, tag = 'backup
   tryCopy(paths.chapterTitlePb(cid), 'chapter_title.pb');
 
   if (fs.existsSync(paths.conversationBrainDir(cid))) {
-    copyDirRecursive(paths.conversationBrainDir(cid), path.join(dest, 'brain'));
+    if (opts.includeFullBrain) {
+      copyDirRecursive(paths.conversationBrainDir(cid), path.join(dest, 'brain'));
+    } else {
+      copyDirRecursiveFiltered(paths.conversationBrainDir(cid), path.join(dest, 'brain'));
+    }
     movedAny = true;
   }
 

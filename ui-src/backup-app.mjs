@@ -45,6 +45,11 @@ function init() {
     savingForm: false,
     scheduleBusy: false,
     pollTimer: null,
+    startingJob: false,
+    clearingLock: false,
+    updateInfo: null,
+    checkingUpdate: false,
+    autoCheckedUpdate: false,
   };
 
   let bridge = null;
@@ -78,12 +83,14 @@ function init() {
     try {
       const data = await bridge.callTool('backup_dashboard_state', {});
       state.dashboard = data;
+      if (data?.updateInfo && !state.updateInfo) state.updateInfo = data.updateInfo;
       if (!state.form || !silent) syncFormFromConfig(data.config);
       if (data.activeJob) {
         state.job = { ...state.job, ...data.activeJob };
         if (data.activeJob.running) schedulePoll();
       }
       state.error = null;
+      maybeAutoCheckUpdate();
     } catch (err) {
       state.error = err.message || String(err);
     } finally {
@@ -106,6 +113,14 @@ function init() {
     }
   }
 
+  function fmtJobSource(src) {
+    if (src === 'hook') return 'Stop Hook';
+    if (src === 'schedule') return '定时任务';
+    if (src === 'mcp-ui') return '图形界面';
+    if (src === 'cli') return '命令行';
+    return '后台任务';
+  }
+
   function schedulePoll() {
     if (state.pollTimer) return;
     state.pollTimer = setTimeout(async () => {
@@ -126,6 +141,8 @@ function init() {
               r.errors?.length ? 'warn' : 'ok',
               `${prefix}：扫描 ${r.scanned}，上传 ${r.uploaded}，未变 ${r.skippedUnchanged}，报错 ${r.errors?.length || 0}（${fmtBytes(r.dryRun ? r.approxUploadBytes : r.actualUploadBytes)}）。`,
             );
+          } else if (res.external) {
+            setNotice('ok', '后台备份已完成，状态已刷新。');
           }
           await refreshDashboard(true);
           if (state.view === 'snapshots') await loadRemote();
@@ -138,14 +155,56 @@ function init() {
   }
 
   async function startBackupJob(dryRun) {
+    if (state.startingJob || state.job.running) return;
+    state.startingJob = true;
+    state.notice = null;
+    render();
     try {
-      state.notice = null;
       const res = await bridge.callTool('backup_start_job', { dryRun });
-      state.job = { running: true, id: res.jobId, kind: dryRun ? 'dry-run' : 'backup', startedAt: res.startedAt, result: null, error: null };
+      state.job = {
+        running: true,
+        id: res.jobId,
+        kind: dryRun ? 'dry-run' : 'backup',
+        external: Boolean(res.external),
+        source: res.source || 'mcp-ui',
+        pid: res.pid || null,
+        startedAt: res.startedAt,
+        result: null,
+        error: null,
+      };
+      if (res.attached) {
+        setNotice('info', `已有后台任务正在运行（来源：${fmtJobSource(res.source)}），已自动接入进度并等待完成。`);
+      }
       render();
       schedulePoll();
     } catch (err) {
       setNotice('err', `无法启动备份：${err.message}`);
+    } finally {
+      state.startingJob = false;
+      render();
+    }
+  }
+
+  async function clearActiveLock() {
+    if (state.clearingLock) return;
+    state.clearingLock = true;
+    render();
+    try {
+      const res = await bridge.callTool('backup_clear_lock', { force: true });
+      if (res.action === 'abort-requested') {
+        setNotice('info', '已请求停止当前备份任务，正在安全收尾…');
+      } else if (res.cleared) {
+        state.job = { running: false, id: null, kind: null, external: false, source: null, pid: null, startedAt: null, result: null, error: null };
+        setNotice('ok', res.killedPid ? `已停止后台备份进程（PID ${res.killedPid}）并释放锁。` : '已清理残留备份锁。');
+      } else {
+        setNotice('warn', `未能解除锁：${res.reason || '无可用锁'}`);
+      }
+      await refreshDashboard(true);
+    } catch (err) {
+      setNotice('err', `解除锁失败：${err.message}`);
+    } finally {
+      state.clearingLock = false;
+      render();
     }
   }
 
@@ -224,6 +283,113 @@ function init() {
     }
   }
 
+  async function copyUpdateCommand(cmd) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd);
+        setNotice('ok', '更新命令已复制到剪贴板。');
+        return;
+      }
+    } catch {
+      // fall back to showing command
+    }
+    setNotice('info', `请复制并在终端运行：${cmd}`);
+  }
+
+  async function checkUpdate(force = false) {
+    if (!bridge || state.checkingUpdate) return;
+    state.checkingUpdate = true;
+    if (force) render();
+    try {
+      const res = await bridge.callTool('backup_check_update', { force });
+      state.updateInfo = res;
+      if (force) {
+        if (!res.ok) setNotice('err', `检查更新失败：${res.error || '未知错误'}`);
+        else if (res.hasUpdate) setNotice('info', `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）。`);
+        else setNotice('ok', `当前已是最新版本 v${res.currentVersion}。`);
+      }
+    } catch (err) {
+      if (force) setNotice('err', `检查更新失败：${err.message}`);
+    } finally {
+      state.checkingUpdate = false;
+      render();
+    }
+  }
+
+  function maybeAutoCheckUpdate() {
+    if (state.autoCheckedUpdate || !bridge) return;
+    const u = state.updateInfo;
+    if (!u || u.stale) {
+      state.autoCheckedUpdate = true;
+      checkUpdate(false);
+    }
+  }
+
+  function renderUpdateBanner() {
+    const u = state.updateInfo;
+    if (!u?.hasUpdate) return '';
+    const url = u.releaseUrl || 'https://github.com/KSLengYu/agy-chat-tools';
+    const cmd = u.updateCommand || 'git clone https://github.com/KSLengYu/agy-chat-tools.git && cd agy-chat-tools && node scripts/install.mjs';
+    return `
+      <div class="banner banner--info" role="status" style="flex-wrap:wrap;gap:10px">
+        <div class="banner-lead">${icon('download', 16)}<span>发现新版本 <strong>v${esc(u.latestVersion)}</strong>（当前 v${esc(u.currentVersion)}）</span></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn--sm" type="button" data-copy-update="${esc(cmd)}">复制更新命令</button>
+          <button class="btn btn--sm btn--primary" type="button" data-open-url="${esc(url)}">查看发布</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderUpdateSection() {
+    const d = state.dashboard;
+    const u = state.updateInfo;
+    const curr = d?.version || u?.currentVersion || '0.2.1';
+    const sourceLabel = u?.source === 'github-release' ? 'GitHub Release' : u?.source === 'github-main' ? 'GitHub main' : '';
+    const repoUrl = u?.releaseUrl || 'https://github.com/KSLengYu/agy-chat-tools';
+    let pill = `<span class="pill pill--idle"><span class="pill-dot"></span>未检查</span>`;
+    if (state.checkingUpdate) pill = `<span class="pill pill--accent"><span class="pill-dot"></span>检查中…</span>`;
+    else if (u?.hasUpdate) pill = `<span class="pill pill--warn"><span class="pill-dot"></span>有新版本 v${esc(u.latestVersion)}</span>`;
+    else if (u && u.ok) pill = `<span class="pill pill--ok"><span class="pill-dot"></span>已是最新</span>`;
+    else if (u && !u.ok) pill = `<span class="pill pill--err"><span class="pill-dot"></span>检查失败</span>`;
+
+    return `
+      <section class="section">
+        <div class="section-header">
+          <h2 class="section-title">版本与更新</h2>
+          <button class="btn btn--sm" type="button" data-action="check-update" ${state.checkingUpdate ? 'disabled' : ''}>${state.checkingUpdate ? '检查中…' : '检查更新'}</button>
+        </div>
+        <div class="group">
+          <div class="row">
+            <div class="row-main"><span class="row-label">当前版本</span><span class="row-desc mono">v${esc(curr)}</span></div>
+            ${pill}
+          </div>
+          ${u ? `
+            <div class="row">
+              <div class="row-main">
+                <span class="row-label">${u.ok ? `远端版本 v${esc(u.latestVersion)}` : '上次检查失败'}</span>
+                <span class="row-desc">${u.ok ? `${esc(sourceLabel)} · ${fmtTime(u.checkedAt)}` : esc(u.error || '无法连接 GitHub')}</span>
+              </div>
+              <button class="btn btn--sm" type="button" data-open-url="${esc(repoUrl)}">${u.hasUpdate ? '查看发布' : '打开仓库'}</button>
+            </div>
+          ` : ''}
+          ${u?.hasUpdate ? `
+            <div class="row row--stack">
+              <div class="row-main">
+                <span class="row-label">更新方式</span>
+                ${u.releaseNotes ? `<span class="row-desc">${esc(u.releaseNotes.slice(0, 220))}</span>` : ''}
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <code class="mono" style="font-size:12px;color:var(--label-2);word-break:break-all;flex:1">${esc(u.updateCommand || '')}</code>
+                <button class="btn btn--sm" type="button" data-copy-update="${esc(u.updateCommand || '')}">复制命令</button>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      </section>
+    `;
+  }
+
   function renderStatusPill() {
     const d = state.dashboard;
     if (state.job.running) {
@@ -261,7 +427,7 @@ function init() {
           `).join('')}
         </nav>
         <div class="sidebar-footer">
-          <span class="truncate">${esc(d?.config?.deviceName || '本机')}</span>
+          <span class="truncate">${esc(d?.config?.deviceName || '本机')}${d?.version ? ` · v${esc(d.version)}` : ''}</span>
           <span class="truncate mono">${esc(d?.config?.remote || '未设置远端')}</span>
         </div>
       </aside>
@@ -284,7 +450,7 @@ function init() {
     const snapCount = d?.snapshotCount ?? d?.recentSnapshots?.length ?? 0;
     const localCount = d?.localConversations ?? 0;
     const trackedCount = d?.trackedConversations ?? 0;
-    const busy = state.job.running;
+    const busy = state.job.running || state.startingJob;
 
     return `
       <div class="page-header">
@@ -299,13 +465,17 @@ function init() {
       </div>
 
       ${renderNotice()}
+      ${renderUpdateBanner()}
 
-      ${busy ? `
+      ${state.job.running ? `
         <div class="group">
           <div class="row row--stack">
-            <div class="row-main">
-              <span class="row-label">${state.job.kind === 'dry-run' ? '正在扫描需要备份的会话…' : '正在打包并增量上传至远端…'}</span>
-              <span class="row-desc tabular">开始于 ${fmtTime(state.job.startedAt)}，可放心切换标签页，任务将在后台继续运行。</span>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;flex-wrap:wrap">
+              <div class="row-main">
+                <span class="row-label">${state.job.external ? '后台自动备份正在运行…' : (state.job.kind === 'dry-run' ? '正在扫描需要备份的会话…' : '正在打包并增量上传至远端…')}</span>
+                <span class="row-desc tabular">${state.job.external ? `来源：${fmtJobSource(state.job.source)}${state.job.pid ? ` · PID ${state.job.pid}` : ''} · 开始于 ${fmtTime(state.job.startedAt)}，完成后自动刷新。` : `开始于 ${fmtTime(state.job.startedAt)}，可放心切换标签页，任务将在后台继续运行。`}</span>
+              </div>
+              <button class="btn btn--sm" type="button" data-action="clear-lock" ${state.clearingLock ? 'disabled' : ''}>${state.clearingLock ? '处理中…' : '停止 / 解除锁'}</button>
             </div>
             <div class="progress-track"><div class="progress-bar"></div></div>
           </div>
@@ -588,6 +758,7 @@ function init() {
       </div>
 
       ${renderNotice()}
+      ${renderUpdateBanner()}
 
       <section class="section">
         <h2 class="section-title">远端与策略</h2>
@@ -638,6 +809,8 @@ function init() {
           </div>
         </div>
       </section>
+
+      ${renderUpdateSection()}
 
       <section class="section">
         <div class="section-header">
@@ -764,8 +937,16 @@ function init() {
 
     root.querySelector('[data-action="backup-now"]')?.addEventListener('click', () => startBackupJob(false));
     root.querySelector('[data-action="dry-run"]')?.addEventListener('click', () => startBackupJob(true));
+    root.querySelector('[data-action="clear-lock"]')?.addEventListener('click', () => clearActiveLock());
     root.querySelector('[data-action="refresh-dash"]')?.addEventListener('click', () => refreshDashboard(false));
     root.querySelector('[data-action="refresh-remote"]')?.addEventListener('click', () => loadRemote());
+    root.querySelector('[data-action="check-update"]')?.addEventListener('click', () => checkUpdate(true));
+    root.querySelectorAll('[data-open-url]').forEach((el) => {
+      el.addEventListener('click', () => bridge?.openLink(el.getAttribute('data-open-url')));
+    });
+    root.querySelectorAll('[data-copy-update]').forEach((el) => {
+      el.addEventListener('click', () => copyUpdateCommand(el.getAttribute('data-copy-update') || ''));
+    });
 
     root.querySelectorAll('[data-restore-snap]').forEach((el) => {
       el.addEventListener('click', () => runRestoreAction({ snapshotId: el.getAttribute('data-restore-snap'), dryRun: true, overwrite: false }));
@@ -862,9 +1043,10 @@ function init() {
 
   createMcpBridge({
     name: 'Chat Backup',
-    version: '0.1.0',
+    version: '0.2.1',
     onInitialData: (data) => {
       state.dashboard = data;
+      if (data?.updateInfo) state.updateInfo = data.updateInfo;
       syncFormFromConfig(data?.config);
       if (data?.activeJob) {
         state.job = { ...state.job, ...data.activeJob };
@@ -872,10 +1054,12 @@ function init() {
       }
       state.loading = false;
       render();
+      maybeAutoCheckUpdate();
     },
   }).then((b) => {
     bridge = b;
     if (!state.dashboard) refreshDashboard(false);
+    else maybeAutoCheckUpdate();
   }).catch((err) => {
     state.loading = false;
     state.error = err.message || String(err);

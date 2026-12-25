@@ -4,8 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 Two independent Antigravity plugins for users who want cloud backups of local conversations or two-way chat sync across macOS, Windows, and Linux machines via `rclone`.
 
-- `agy-chat-backup` (**v0.2.0**): one-way incremental backup, snapshot browsing, point-in-time or single-chat restore (with automatic pre-restore rollback), and Markdown export.
-- `agy-chat-sync` (**v0.2.0**): multi-device two-way sync with 3-way conflict detection, fork-on-conflict (`[冲突副本 - Device]`), deletion tombstones (edit-after-delete wins), deferred staging for open chats, soft leases, and cross-OS path mapping.
+- `agy-chat-backup` (**v0.2.1**): one-way incremental backup, snapshot browsing, point-in-time or single-chat restore (with automatic pre-restore rollback), and Markdown export.
+- `agy-chat-sync` (**v0.2.1**): multi-device two-way sync with 3-way conflict detection, fork-on-conflict (`[冲突副本 - Device]`), deletion tombstones (edit-after-delete wins), deferred staging for open chats, soft leases, and cross-OS path mapping.
 
 Shared code lives in `shared/` and is copied into each plugin's `lib/core/` by `scripts/sync-shared.mjs`. Once installed, neither plugin depends on the other or on `node_modules/`.
 
@@ -81,6 +81,7 @@ On Windows PowerShell, replace `~/.gemini/config/plugins/` with `$HOME\.gemini\c
 - In testing across two Macs, 154 chats (~914 MB in `core` profile) synced to a second machine in 2m 19s; steady-state scans take 24-35s.
 - Both plugins flush **backup-state.json** and **sync-state.json** atomically after each conversation and handle `SIGTERM` / `SIGINT` so interrupted runs resume without re-uploading completed chats.
 - Before replacing, deleting, or cloning a local database, `agy-chat-sync` writes a write-ahead intent log at `journal/<uuid>.json`. If the machine loses power mid-operation, the next run rolls back or finishes the operation and clears orphaned files under `tmp/`.
+- Packing and extraction stream through zlib instead of buffering entire SQLite databases in RAM (135-165 MB peak footprint across 170 chats); job locks use 15-second heartbeats, token ownership checks, and auto-attach in the sidebar UI (run `cli.mjs unlock` or `cli.mjs check-update` from the terminal).
 
 ## Tests
 
@@ -89,7 +90,7 @@ npm run sync-shared:check
 npm test
 ```
 
-All 14 tests run inside isolated temporary directories and do not touch `~/.gemini/antigravity/`. If you edit files under `shared/` or `ui-src/`, run **npm run sync-shared && npm run build-ui** before committing.
+All 23 tests run inside isolated temporary directories and do not touch `~/.gemini/antigravity/`. If you edit files under `shared/` or `ui-src/`, run **npm run sync-shared && npm run build-ui** before committing.
 
 ## Limitations
 

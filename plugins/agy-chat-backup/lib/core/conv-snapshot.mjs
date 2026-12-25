@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getAgyPaths, toPosixPath } from './agy-paths.mjs';
-import { createTarGz, sha256Buffer, sha256FileSync } from './archive-bundle.mjs';
+import { createTarGzStream, sha256Buffer, sha256FileSync } from './archive-bundle.mjs';
 import {
   normalizeAnnotationsForHash,
   readAnnotationFile,
@@ -216,7 +216,9 @@ export async function packConversationBundle(agyDataDir, cid, outTarGzPath, opts
     pathMapperCtx: pathCtx,
   });
 
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-pack-'));
+  const tempRoot = opts.tempRoot || os.tmpdir();
+  fs.mkdirSync(tempRoot, { recursive: true });
+  const tempDir = fs.mkdtempSync(path.join(tempRoot, 'agy-pack-'));
   try {
     const snapDbPath = path.join(tempDir, `${cid}.db`);
     const backupRes = await backupSqliteToFile(dbPath, snapDbPath);
@@ -286,7 +288,7 @@ export async function packConversationBundle(agyDataDir, cid, outTarGzPath, opts
       }
     }
 
-    const tarInfo = createTarGz(entries, outTarGzPath, { mtime: 0 });
+    const tarInfo = await createTarGzStream(entries, outTarGzPath, { mtime: 0 });
     return {
       bundleSha256: tarInfo.sha256,
       sizeBytes: tarInfo.sizeBytes,

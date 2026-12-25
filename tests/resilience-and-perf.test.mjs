@@ -6,8 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { runBackup } from '../plugins/agy-chat-backup/lib/backup-engine.mjs';
 import { moveConversationToTrash } from '../plugins/agy-chat-sync/lib/conflict-fork.mjs';
+import { pruneExpiredTrash } from '../plugins/agy-chat-sync/lib/state-store.mjs';
 import { runSync } from '../plugins/agy-chat-sync/lib/sync-engine.mjs';
-import { sha256FileSync } from '../shared/archive-bundle.mjs';
+import { createTarGzStream, extractTarGzStream, sha256FileSync } from '../shared/archive-bundle.mjs';
 import { packConversationBundle } from '../shared/conv-snapshot.mjs';
 import {
   cleanupStaleTempDirs,
@@ -20,7 +21,7 @@ import {
   readLocalSummaryRow,
   writeAnnotationFile,
 } from '../shared/local-index.mjs';
-import { encodeFields, parseAgyhubSummaries, WIRE_LEN, WIRE_VARINT } from '../shared/protobuf-wire.mjs';
+import { decodeFields, encodeFields, parseAgyhubSummaries, WIRE_LEN, WIRE_VARINT } from '../shared/protobuf-wire.mjs';
 import { readConversationLogicalStats, verifySqliteIntegrity } from '../shared/sqlite-backup.mjs';
 
 function makeConv(agyDir, cid, title, steps) {
@@ -278,6 +279,176 @@ test('concurrent 2-device sync across 10 conversations produces 0 errors and val
     else process.env.AGY_DATA_DIR = prevAgy;
     if (prevPd === undefined) delete process.env.PLUGIN_DATA;
     else process.env.PLUGIN_DATA = prevPd;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('subagent field 6 parent UUID stays intact across sync, pre-apply trash is removed, and second sync is a no-op', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sub-loop-'));
+  const prevAgy = process.env.AGY_DATA_DIR;
+  const prevPd = process.env.PLUGIN_DATA;
+  try {
+    const devA = path.join(root, 'dev-a');
+    const devB = path.join(root, 'dev-b');
+    const remoteDir = path.join(root, 'remote');
+    delete process.env.PLUGIN_DATA;
+
+    const cid = '60000000-0000-4000-8000-000000000001';
+    const parentCid = '60000000-0000-4000-8000-999999999999';
+    makeConv(devA, cid, 'Subagent Chat', ['u-0', 'a-0']);
+    // Set trajectory_metadata_blob field 6 to parentCid (different from cid)
+    const dbA = new DatabaseSync(path.join(devA, 'conversations', `${cid}.db`));
+    const tmbWithParent = encodeFields([
+      { fieldNumber: 6, wireType: WIRE_LEN, value: Buffer.from(parentCid, 'utf8') },
+      { fieldNumber: 7, wireType: WIRE_LEN, value: Buffer.from('file:///Users/alice/Desktop/proj', 'utf8') },
+    ]);
+    dbA.prepare("INSERT OR REPLACE INTO trajectory_metadata_blob VALUES ('main', ?)").run(tmbWithParent);
+    dbA.close();
+
+    process.env.AGY_DATA_DIR = devA;
+    const push1 = await runSync({
+      remote: `local:${remoteDir}`,
+      agyDataDir: devA,
+      configOverrides: { deviceId: 'dev-a', deviceName: 'A', walQuietSec: 0, concurrency: 2 },
+    });
+    assert.equal(push1.pushed, 1);
+    assert.equal(push1.errors.length, 0);
+
+    // Pull on Device B
+    process.env.AGY_DATA_DIR = devB;
+    const pull1 = await runSync({
+      remote: `local:${remoteDir}`,
+      agyDataDir: devB,
+      configOverrides: { deviceId: 'dev-b', deviceName: 'B', walQuietSec: 0, concurrency: 2 },
+    });
+    assert.equal(pull1.pulled, 1);
+    assert.equal(pull1.errors.length, 0);
+
+    // Field 6 MUST remain parentCid on Device B
+    const bStats = await readConversationLogicalStats(path.join(devB, 'conversations', `${cid}.db`));
+    const f6 = decodeFields(bStats.trajectoryMetadataBlob).find((f) => f.fieldNumber === 6 && f.wireType === WIRE_LEN);
+    assert.equal(f6?.value.toString('utf8'), parentCid);
+
+    // Update Device A (rev 2) so Device B triggers fast-forward pull with transient pre-apply trash
+    const dbA2 = new DatabaseSync(path.join(devA, 'conversations', `${cid}.db`));
+    dbA2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 1, 2, ?)').run(Buffer.from('a-1', 'utf8'));
+    dbA2.close();
+    process.env.AGY_DATA_DIR = devA;
+    const push2 = await runSync({
+      remote: `local:${remoteDir}`,
+      agyDataDir: devA,
+      configOverrides: { deviceId: 'dev-a', deviceName: 'A', walQuietSec: 0, concurrency: 2 },
+    });
+    assert.equal(push2.pushed, 1);
+
+    process.env.AGY_DATA_DIR = devB;
+    const pull2 = await runSync({
+      remote: `local:${remoteDir}`,
+      agyDataDir: devB,
+      configOverrides: { deviceId: 'dev-b', deviceName: 'B', walQuietSec: 0, concurrency: 2 },
+    });
+    assert.equal(pull2.pulled, 1);
+    assert.equal(pull2.errors.length, 0);
+
+    const bTrashDir = path.join(devB, 'plugin_data', 'agy-chat-sync', 'sync-trash');
+    const bTrashItems = fs.existsSync(bTrashDir) ? fs.readdirSync(bTrashDir) : [];
+    assert.deepEqual(bTrashItems, []);
+
+    // Second consecutive sync on Device B MUST converge cleanly with 0 pulls/pushes
+    const pull3 = await runSync({
+      remote: `local:${remoteDir}`,
+      agyDataDir: devB,
+      configOverrides: { deviceId: 'dev-b', deviceName: 'B', walQuietSec: 0, concurrency: 2 },
+    });
+    assert.equal(pull3.pulled, 0);
+    assert.equal(pull3.pushed, 0);
+    assert.equal(pull3.unchanged, 1);
+    assert.equal(pull3.errors.length, 0);
+  } finally {
+    if (prevAgy === undefined) delete process.env.AGY_DATA_DIR;
+    else process.env.AGY_DATA_DIR = prevAgy;
+    if (prevPd === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPd;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('pruneExpiredTrash enforces maxTrashMb while preserving journal-protected paths', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-trash-cap-'));
+  const prevAgy = process.env.AGY_DATA_DIR;
+  const prevPd = process.env.PLUGIN_DATA;
+  try {
+    const agyDir = path.join(root, 'agy');
+    const syncPd = path.join(agyDir, 'plugin_data', 'agy-chat-sync');
+    const trashRoot = path.join(syncPd, 'sync-trash');
+    process.env.AGY_DATA_DIR = agyDir;
+    delete process.env.PLUGIN_DATA;
+    fs.mkdirSync(trashRoot, { recursive: true });
+
+    const makeEntry = (name, bytes, ageSec) => {
+      const dir = path.join(trashRoot, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'blob.bin'), Buffer.alloc(bytes, 0x33));
+      const t = (Date.now() - ageSec * 1000) / 1000;
+      fs.utimesSync(dir, t, t);
+      return dir;
+    };
+
+    const protectedDir = makeEntry('00-protected', 600 * 1024, 300);
+    const oldDir = makeEntry('01-old', 600 * 1024, 200);
+    const midDir = makeEntry('02-mid', 600 * 1024, 100);
+    const newestDir = makeEntry('03-newest', 300 * 1024, 10);
+
+    writeJournal(syncPd, '70000000-0000-4000-8000-000000000001', { op: 'apply', trashPath: protectedDir });
+
+    const removed = pruneExpiredTrash(30, 1); // 1 MB cap
+    assert.equal(removed, 2);
+    assert.equal(fs.existsSync(protectedDir), true);
+    assert.equal(fs.existsSync(oldDir), false);
+    assert.equal(fs.existsSync(midDir), false);
+    assert.equal(fs.existsSync(newestDir), true);
+  } finally {
+    if (prevAgy === undefined) delete process.env.AGY_DATA_DIR;
+    else process.env.AGY_DATA_DIR = prevAgy;
+    if (prevPd === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPd;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createTarGzStream and extractTarGzStream round-trip Unicode/binary/empty entries and honor filter', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-stream-tar-'));
+  try {
+    const srcBin = path.join(root, 'data.bin');
+    const payload = Buffer.alloc(1024 * 1024 + 37);
+    for (let i = 0; i < payload.length; i++) payload[i] = (i * 31) & 0xff;
+    fs.writeFileSync(srcBin, payload);
+
+    const archive = path.join(root, 'test.tar.gz');
+    const packed = await createTarGzStream([
+      { name: 'db/conversation.db', filePath: srcBin },
+      { name: 'brain/.system_generated/logs/transcript.jsonl', data: '{"type":"USER_INPUT","content":"hi"}\n' },
+      { name: 'brain/中文目录/笔记说明-很长的名字-为了触发PAX扩展头部测试.md', data: '你好世界' },
+      { name: 'brain/empty.txt', data: Buffer.alloc(0) },
+    ], archive);
+    assert.equal(packed.entryCount, 4);
+    assert.equal(packed.sha256, sha256FileSync(archive));
+
+    const outAll = path.join(root, 'out-all');
+    const extracted = await extractTarGzStream(archive, outAll);
+    assert.equal(extracted.length, 4);
+    assert.ok(fs.readFileSync(path.join(outAll, 'db', 'conversation.db')).equals(payload));
+    assert.equal(fs.readFileSync(path.join(outAll, 'brain/中文目录/笔记说明-很长的名字-为了触发PAX扩展头部测试.md'), 'utf8'), '你好世界');
+    assert.equal(fs.readFileSync(path.join(outAll, 'brain/empty.txt')).length, 0);
+
+    const outFiltered = path.join(root, 'out-filtered');
+    const filtered = await extractTarGzStream(archive, outFiltered, {
+      filter: (rel) => rel === 'brain/.system_generated/logs/transcript.jsonl',
+    });
+    assert.deepEqual(filtered, ['brain/.system_generated/logs/transcript.jsonl']);
+    assert.equal(fs.existsSync(path.join(outFiltered, 'db', 'conversation.db')), false);
+    assert.equal(fs.readFileSync(path.join(outFiltered, 'brain/.system_generated/logs/transcript.jsonl'), 'utf8'), '{"type":"USER_INPUT","content":"hi"}\n');
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

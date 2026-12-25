@@ -48,7 +48,7 @@ async function main() {
   fs.writeFileSync(hookStatePath, JSON.stringify({ lastTriggerMs: Date.now() }), 'utf8');
 
   const cliPath = path.join(__dirname, 'cli.mjs');
-  const child = spawn(process.execPath, [cliPath, 'sync', '--quiet'], {
+  const child = spawn(process.execPath, [cliPath, 'sync', '--quiet', '--source', 'hook'], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
