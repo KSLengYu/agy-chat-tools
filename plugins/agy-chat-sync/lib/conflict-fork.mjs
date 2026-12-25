@@ -7,7 +7,7 @@ import {
   upsertLocalSummaryAndHub,
   writeAnnotationFile,
 } from './core/local-index.mjs';
-import { rewriteRawSummary, rewriteTrajectoryMetadata } from './core/protobuf-wire.mjs';
+import { extractMetadataInfo, rewriteRawSummary, rewriteTrajectoryMetadata } from './core/protobuf-wire.mjs';
 import { openSqliteReadWrite, verifySqliteIntegrity } from './core/sqlite-backup.mjs';
 
 const EPHEMERAL_BRAIN_DIRS = new Set([
@@ -79,11 +79,43 @@ export function moveConversationToTrash(agyDataDir, cid, trashDir, tag = 'backup
 }
 
 /**
+ * Archives an extracted remote bundle into sync-trash/ so a losing remote branch
+ * in keep-winner or manual resolution can still be restored later.
+ */
+export function archiveExtractedBundleToTrash(extractDir, cid, trashDir, tag = 'conflict-remote') {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const dest = path.join(trashDir, `${stamp}-${tag}-${cid}`);
+  let movedAny = false;
+
+  const tryCopy = (src, targetRel) => {
+    if (!fs.existsSync(src)) return;
+    const out = path.join(dest, targetRel);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.copyFileSync(src, out);
+    movedAny = true;
+  };
+
+  tryCopy(path.join(extractDir, 'db', 'conversation.db'), `${cid}.db`);
+  tryCopy(path.join(extractDir, 'meta', 'annotation.pbtxt'), 'annotation.pbtxt');
+  tryCopy(path.join(extractDir, 'meta', 'chapter_title.pb'), 'chapter_title.pb');
+  tryCopy(path.join(extractDir, 'meta', 'summary.json'), 'summary.json');
+  tryCopy(path.join(extractDir, 'meta', 'raw_summary.pb'), 'raw_summary.pb');
+
+  const brainSrc = path.join(extractDir, 'brain');
+  if (fs.existsSync(brainSrc)) {
+    copyDirRecursiveFiltered(brainSrc, path.join(dest, 'brain'));
+    movedAny = true;
+  }
+
+  return movedAny ? dest : null;
+}
+
+/**
  * Clones a conflicting conversation branch into a brand-new UUID with rewritten:
  *  - SQLite trajectory_meta (cascade_id, trajectory_id)
- *  - SQLite trajectory_metadata_blob protobuf (field 6 = newCid, optional uriRewriter)
- *  - annotation.pbtxt (title prefixed with "[冲突副本 - <conflictDeviceName>] ")
- *  - raw_summary protobuf (field 1 title, field 4 trajectory_id, field 15.1 title, field 17.6 newCid)
+ *  - SQLite trajectory_metadata_blob protobuf (field 6 = newCid unless non-self parent ref, optional uriRewriter)
+ *  - annotation.pbtxt (title prefixed with titlePrefix or "[冲突副本 - <conflictDeviceName>] ")
+ *  - raw_summary protobuf (field 1 title, field 4 trajectory_id, field 15.1 title, field 17.6 newCid if self)
  *  - conversation_summaries.db + agyhub_summaries_proto.pb + conversations_fts
  */
 export async function cloneAsConflictCopy(agyDataDir, {
@@ -94,6 +126,8 @@ export async function cloneAsConflictCopy(agyDataDir, {
   sourceSummaryRow,
   sourceRawSummaryBytes,
   conflictDeviceName,
+  titlePrefix,
+  oldConversationId,
   uriRewriter,
   projectId,
 }) {
@@ -107,6 +141,7 @@ export async function cloneAsConflictCopy(agyDataDir, {
   fs.mkdirSync(paths.conversationsDir, { recursive: true });
   fs.copyFileSync(sourceDbPath, destDbPath);
 
+  let preserveParentField6 = false;
   let db;
   try {
     db = await openSqliteReadWrite(destDbPath);
@@ -118,8 +153,19 @@ export async function cloneAsConflictCopy(agyDataDir, {
     try {
       const tmbRow = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1;").get();
       if (tmbRow && tmbRow.data) {
-        const rewritten = rewriteTrajectoryMetadata(Buffer.from(tmbRow.data), {
-          conversationId: newCid,
+        const origBuf = Buffer.from(tmbRow.data);
+        if (oldConversationId) {
+          try {
+            const info = extractMetadataInfo(origBuf);
+            if (info.conversationId && info.conversationId !== oldConversationId) {
+              preserveParentField6 = true;
+            }
+          } catch {
+            // keep default rewrite behavior if malformed
+          }
+        }
+        const rewritten = rewriteTrajectoryMetadata(origBuf, {
+          ...(preserveParentField6 ? {} : { conversationId: newCid }),
           uriRewriter,
           projectId,
         });
@@ -151,7 +197,8 @@ export async function cloneAsConflictCopy(agyDataDir, {
     ? parsePbtxtAnnotations(fs.readFileSync(sourceAnnPath, 'utf8'))
     : {};
   const origTitle = origAnn.title || sourceSummaryRow?.title || 'Untitled';
-  const conflictTitle = `[冲突副本 - ${conflictDeviceName || 'device'}] ${origTitle}`;
+  const prefix = titlePrefix !== undefined ? String(titlePrefix) : `[冲突副本 - ${conflictDeviceName || 'device'}] `;
+  const conflictTitle = `${prefix}${origTitle}`;
 
   writeAnnotationFile(agyDataDir, newCid, {
     ...origAnn,
@@ -168,7 +215,7 @@ export async function cloneAsConflictCopy(agyDataDir, {
       newRawSummary = rewriteRawSummary(newRawSummary, {
         title: conflictTitle,
         trajectoryId: newTrajectoryId,
-        conversationId: newCid,
+        ...(preserveParentField6 ? {} : { conversationId: newCid }),
         uriRewriter,
         projectId,
       });

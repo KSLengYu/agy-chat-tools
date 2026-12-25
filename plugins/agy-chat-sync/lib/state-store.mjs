@@ -52,6 +52,25 @@ export function appendConflict(entry) {
   writeJsonAtomic(getConflictsPath(), trimmed);
 }
 
+export function markConflictResolved(matcherFn, resolutionMeta = {}) {
+  if (typeof matcherFn !== 'function') return 0;
+  const list = loadConflicts();
+  const resolvedAt = resolutionMeta.resolvedAt || new Date().toISOString();
+  let updated = 0;
+  const next = list.map((entry) => {
+    if (!matcherFn(entry)) return entry;
+    updated++;
+    return {
+      ...entry,
+      ...resolutionMeta,
+      resolved: true,
+      resolvedAt,
+    };
+  });
+  if (updated > 0) writeJsonAtomic(getConflictsPath(), next);
+  return updated;
+}
+
 export function listStagedEntries() {
   const dir = getStagingDir();
   if (!fs.existsSync(dir)) return [];

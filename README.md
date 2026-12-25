@@ -5,7 +5,7 @@ English | [简体中文](README.zh-CN.md)
 Two independent Antigravity plugins for users who want cloud backups of local conversations or two-way chat sync across macOS, Windows, and Linux machines via `rclone`.
 
 - `agy-chat-backup` (**v0.2.1**): one-way incremental backup, snapshot browsing, point-in-time or single-chat restore (with automatic pre-restore rollback), and Markdown export.
-- `agy-chat-sync` (**v0.2.1**): multi-device two-way sync with 3-way conflict detection, fork-on-conflict (`[冲突副本 - Device]`), deletion tombstones (edit-after-delete wins), deferred staging for open chats, soft leases, and cross-OS path mapping.
+- `agy-chat-sync` (**v0.2.1**): multi-device two-way sync with 3-way conflict detection, step-prefix fast-forward, configurable conflict policies (`keep-winner` default archiving the loser to `sync-trash/`, `manual`, or `fork`), deletion tombstones (edit-after-delete wins), deferred staging for open chats, soft leases, and cross-OS path mapping.
 
 Shared code lives in `shared/` and is copied into each plugin's `lib/core/` by `scripts/sync-shared.mjs`. Once installed, neither plugin depends on the other or on `node_modules/`.
 
@@ -14,7 +14,7 @@ Shared code lives in `shared/` and is copied into each plugin's `lib/core/` by `
 Each plugin bundles a single-file MCP App (**ui/app.html**) built with **npm run build-ui** during development. After installation, **Chat Backup** and **Chat Sync** appear in Antigravity's left sidebar and right auxiliary pane `+` menu, following the host light or dark theme automatically.
 
 - Chat Backup covers overview metrics, snapshots and restore (with confirmation before overwriting and Markdown preview), scheduled runs with logs, and environment diagnostics.
-- Chat Sync shows connected devices, offline conversation peek without restarting Antigravity, the staging queue and conflict history, Git remote auto-discovery with `pathMap` rules, schedules, and diagnostics.
+- Chat Sync shows connected devices, offline conversation peek without restarting Antigravity, the staging queue with side-by-side conflict comparison/resolution and branch restore, Git remote auto-discovery with `pathMap` rules, schedules, and diagnostics.
 
 ## Install
 

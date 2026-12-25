@@ -163,15 +163,21 @@ test('agy-chat-sync MCP App handshake, metadata, HTML resource, and app tools', 
 
     await client.request('tools/call', {
       name: 'sync_update_config',
-      arguments: { remote: `local:${remoteDir}`, deviceName: 'TestSync' },
+      arguments: { remote: `local:${remoteDir}`, deviceName: 'TestSync', conflictPolicy: 'manual' },
     });
 
     const dash = (await client.request('tools/call', { name: 'sync_dashboard_state', arguments: {} })).structuredContent;
     assert.equal(dash.configured, true);
     assert.equal(dash.pendingJournals, 0);
     assert.equal(dash.version, '0.2.1');
+    assert.equal(dash.config.conflictPolicy, 'manual');
+    assert.equal(dash.pendingConflictCount, 0);
+    assert.equal(dash.activeForkCount, 0);
+    assert.equal(dash.busyStagedCount, 0);
     assert.ok(toolsRes.tools.find((t) => t.name === 'sync_check_update'));
     assert.ok(toolsRes.tools.find((t) => t.name === 'sync_clear_lock'));
+    assert.ok(toolsRes.tools.find((t) => t.name === 'sync_compare_conflict'));
+    assert.ok(toolsRes.tools.find((t) => t.name === 'sync_resolve_conflict'));
 
     // Simulate active external background hook lock -> UI attaches cleanly without throwing
     const lockPath = path.join(agyDir, 'plugin_data', 'agy-chat-sync', 'sync.lock');
@@ -207,6 +213,10 @@ test('agy-chat-sync MCP App handshake, metadata, HTML resource, and app tools', 
 
     const conflicts = (await client.request('tools/call', { name: 'sync_list_conflicts', arguments: {} })).structuredContent;
     assert.equal(conflicts.count, 0);
+    assert.deepEqual(conflicts.pendingConflicts, []);
+    assert.deepEqual(conflicts.activeForks, []);
+    assert.deepEqual(conflicts.busyStaged, []);
+    assert.deepEqual(conflicts.history, []);
 
     const list = (await client.request('tools/call', { name: 'sync_list_conversations', arguments: {} })).structuredContent;
     assert.deepEqual(list.conversations, []);

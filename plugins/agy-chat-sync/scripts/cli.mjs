@@ -8,7 +8,13 @@ import { discoverGitRemotes } from '../lib/core/path-mapper.mjs';
 import { createTransport, findRcloneBinary, isLocalRemoteSpec } from '../lib/core/rclone-transport.mjs';
 import { getSqliteAvailability } from '../lib/core/sqlite-backup.mjs';
 import { checkForUpdates, readInstalledVersion } from '../lib/core/update-checker.mjs';
-import { clearSyncLock, getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
+import { clearSyncLock, CONFLICT_POLICIES, getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
+import {
+  listConflictOverview,
+  resolveForkConversation,
+  resolveStagedConflict,
+  restoreArchivedConflict,
+} from '../lib/conflict-resolver.mjs';
 import { getScheduleStatus, installSchedule, uninstallSchedule } from '../lib/scheduler.mjs';
 import { getPendingJournals, listStagedEntries, loadConflicts, loadSyncState } from '../lib/state-store.mjs';
 import { applyStaged, peekConversation, runSync } from '../lib/sync-engine.mjs';
@@ -56,12 +62,13 @@ async function main() {
     console.log([
       'agy-chat-sync CLI',
       'Commands:',
-      '  init --remote <gdrive:AGY-Chat-Sync|local:/path> [--device-name <name>] [--profile core|standard|full] [--auto-hook]',
+      '  init --remote <gdrive:AGY-Chat-Sync|local:/path> [--device-name <name>] [--profile core|standard|full] [--conflict-policy keep-winner|manual|fork] [--auto-hook]',
       '  status [--json]',
       '  doctor [--json]',
       '  sync|push|pull [--remote ...] [--only <uuid>] [--dry-run] [--force-apply] [--json] [--quiet]',
       '  apply-staged [--force-apply] [--json]',
       '  conflicts [--json]',
+      '  resolve-conflict (--fork <uuid> [--orig <uuid>] --action keep-original|use-fork|keep-both | --staged <uuid> --choice keep-local|use-remote|fork | --restore-trash <path>) [--json]',
       '  peek --id <uuid> [--tail 20] [--json]',
       '  map-path (list | set <key> <localPath> | remove <key> | add-git-root <dir> | discover) [--json]',
       '  schedule (install|uninstall|status) [--interval-min 15] [--dry-run] [--json]',
@@ -81,6 +88,13 @@ async function main() {
     if (flags['fallback-workspace']) cfg.fallbackWorkspace = String(flags['fallback-workspace']);
     if (flags['wal-quiet-sec'] !== undefined) cfg.walQuietSec = Number(flags['wal-quiet-sec']);
     if (flags['trash-days'] !== undefined) cfg.trashRetentionDays = Number(flags['trash-days']);
+    if (flags['conflict-policy']) {
+      const policy = String(flags['conflict-policy']);
+      if (!CONFLICT_POLICIES.includes(policy)) {
+        throw new Error(`Invalid --conflict-policy "${policy}". Expected one of: ${CONFLICT_POLICIES.join(', ')}`);
+      }
+      cfg.conflictPolicy = policy;
+    }
     if (flags['auto-hook']) cfg.autoHook = true;
     if (flags['no-auto-hook']) cfg.autoHook = false;
     if (flags['hook-interval-min'] !== undefined) cfg.hookMinIntervalMin = Number(flags['hook-interval-min']);
@@ -214,10 +228,60 @@ async function main() {
   }
 
   if (cmd === 'conflicts') {
-    const list = loadConflicts();
-    output({ count: list.length, conflicts: list }, asJson, [
-      `Recorded conflicts (${list.length}):`,
-      ...list.slice(-20).map((c) => `  - [${c.recordedAt}] orig=${c.originalConversationId} winner=${c.winner} fork=${c.forkConversationId} "${c.forkTitle}"`),
+    const overview = await listConflictOverview(getAgyDataDir());
+    const data = {
+      count: overview.history.length,
+      pendingConflictCount: overview.pendingConflicts.length,
+      activeForkCount: overview.activeForks.length,
+      busyStagedCount: overview.busyStaged.length,
+      conflicts: overview.history,
+      ...overview,
+    };
+    output(data, asJson, [
+      `Conflicts overview: pending=${overview.pendingConflicts.length}, activeForks=${overview.activeForks.length}, busyStaged=${overview.busyStaged.length}, history=${overview.history.length}`,
+      ...(overview.pendingConflicts.length ? [
+        '  Pending manual review:',
+        ...overview.pendingConflicts.map((p) => `    - ${p.conversationId} "${p.title}" (local=${p.localStepCount ?? '?'}, remote=${p.stepCount}, by=${p.updatedByName})`),
+      ] : []),
+      ...(overview.activeForks.length ? [
+        '  Active conflict forks:',
+        ...overview.activeForks.map((f) => `    - ${f.forkConversationId} "${f.forkTitle}" (${f.forkSteps} steps) vs orig=${f.originalConversationId || 'unmatched'} (${f.originalSteps ?? '?'} steps)`),
+      ] : []),
+      ...(overview.history.length ? [
+        '  Recent history:',
+        ...overview.history.slice(0, 20).map((c) => `    - [${c.recordedAt}] orig=${c.originalConversationId} policy=${c.policy || 'fork'} resolved=${Boolean(c.resolved)} winner=${c.winner} fork=${c.forkConversationId || '-'} trash=${c.trashExists ? 'yes' : 'no'}`),
+      ] : []),
+    ]);
+    return;
+  }
+
+  if (cmd === 'resolve-conflict') {
+    const agyDir = getAgyDataDir();
+    let res;
+    if (flags.fork) {
+      const action = String(flags.action || '');
+      if (!action) throw new Error('Usage: resolve-conflict --fork <uuid> [--orig <uuid>] --action keep-original|use-fork|keep-both');
+      res = await resolveForkConversation(agyDir, {
+        forkCid: String(flags.fork),
+        originalCid: flags.orig ? String(flags.orig) : undefined,
+        action,
+      });
+    } else if (flags.staged) {
+      const choice = String(flags.choice || '');
+      if (!choice) throw new Error('Usage: resolve-conflict --staged <uuid> --choice keep-local|use-remote|fork');
+      res = await resolveStagedConflict(agyDir, {
+        cid: String(flags.staged),
+        choice,
+      });
+    } else if (flags['restore-trash']) {
+      res = await restoreArchivedConflict(agyDir, {
+        trashPath: String(flags['restore-trash']),
+      });
+    } else {
+      throw new Error('Usage: resolve-conflict (--fork <uuid> --action ... | --staged <uuid> --choice ... | --restore-trash <path>)');
+    }
+    output(res, asJson, [
+      `Resolved: ${JSON.stringify(res)}`,
     ]);
     return;
   }

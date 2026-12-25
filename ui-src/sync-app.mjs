@@ -33,7 +33,15 @@ function init() {
     peekData: null,
     peekLoading: false,
     conflicts: [],
+    conflictOverview: null,
     conflictsLoaded: false,
+    conflictsLoading: false,
+    compareOpen: false,
+    compareLoading: false,
+    compareData: null,
+    compareTarget: null,
+    confirmState: null,
+    resolveBusy: false,
     paths: null,
     pathsLoading: false,
     newMapKey: '',
@@ -63,6 +71,7 @@ function init() {
       remote: cfg.remote || '',
       deviceName: cfg.deviceName || '',
       profile: cfg.profile || 'core',
+      conflictPolicy: cfg.conflictPolicy || 'keep-winner',
       concurrency: cfg.concurrency ?? 4,
       walQuietSec: cfg.walQuietSec ?? 15,
       trashRetentionDays: cfg.trashRetentionDays ?? 7,
@@ -127,14 +136,75 @@ function init() {
   }
 
   async function loadConflicts() {
+    state.conflictsLoading = true;
+    render();
     try {
       const res = await bridge.callTool('sync_list_conflicts', {});
-      state.conflicts = res.conflicts || [];
+      state.conflicts = res.conflicts || res.history || [];
+      state.conflictOverview = {
+        pendingConflicts: res.pendingConflicts || [],
+        busyStaged: res.busyStaged || [],
+        activeForks: res.activeForks || [],
+        history: res.history || res.conflicts || [],
+      };
       state.conflictsLoaded = true;
-      render();
     } catch (err) {
       setNotice('err', `读取冲突记录失败：${err.message}`);
+    } finally {
+      state.conflictsLoading = false;
+      render();
     }
+  }
+
+  async function openCompare(target) {
+    state.compareTarget = target;
+    state.compareOpen = true;
+    state.compareLoading = true;
+    state.compareData = null;
+    render();
+    try {
+      const args = target.kind === 'staged'
+        ? { stagedCid: target.cid, tail: 12 }
+        : { originalCid: target.originalCid || undefined, forkCid: target.forkCid, tail: 12 };
+      state.compareData = await bridge.callTool('sync_compare_conflict', args);
+    } catch (err) {
+      state.compareOpen = false;
+      setNotice('err', `读取对比差异失败：${err.message}`);
+    } finally {
+      state.compareLoading = false;
+      render();
+    }
+  }
+
+  async function executeResolve(payload, successText) {
+    if (state.resolveBusy) return;
+    state.resolveBusy = true;
+    render();
+    try {
+      const res = await bridge.callTool('sync_resolve_conflict', payload);
+      state.confirmState = null;
+      state.compareOpen = false;
+      state.compareData = null;
+      state.compareTarget = null;
+      const msg = res?.warning ? `${successText}（提示：${res.warning}）` : successText;
+      setNotice(res?.warning ? 'warn' : 'ok', msg);
+      await Promise.all([refreshDashboard(true), loadConflicts()]);
+    } catch (err) {
+      state.confirmState = null;
+      setNotice('err', `操作失败：${err.message}`);
+    } finally {
+      state.resolveBusy = false;
+      render();
+    }
+  }
+
+  function requestResolveAction(item) {
+    if (item.skipConfirm) {
+      executeResolve(item.payload, item.successText);
+      return;
+    }
+    state.confirmState = item;
+    render();
   }
 
   async function loadPaths(discover = false) {
@@ -266,6 +336,7 @@ function init() {
         remote: state.form.remote.trim(),
         deviceName: state.form.deviceName.trim(),
         profile: state.form.profile,
+        conflictPolicy: state.form.conflictPolicy,
         concurrency: Number(state.form.concurrency) || 4,
         walQuietSec: Number(state.form.walQuietSec) || 15,
         trashRetentionDays: Number(state.form.trashRetentionDays) || 7,
@@ -434,7 +505,7 @@ function init() {
 
   function renderSidebar() {
     const d = state.dashboard;
-    const alertCount = (d?.stagedCount || 0) + (d?.pendingJournals || 0);
+    const alertCount = (d?.pendingConflictCount || 0) + (d?.activeForkCount || 0) + (d?.busyStagedCount || 0) + (d?.pendingJournals || 0);
     const items = [
       { id: 'overview', label: '总览', ic: 'home' },
       { id: 'peek', label: '预览', ic: 'eye' },
@@ -515,9 +586,16 @@ function init() {
         </div>
       ` : ''}
 
-      ${(d?.stagedCount || 0) > 0 ? `
+      ${((d?.pendingConflictCount || 0) > 0 || (d?.activeForkCount || 0) > 0) ? `
         <div class="banner banner--warn">
-          <div class="banner-lead">${icon('alert', 16)}<span>有 ${d.stagedCount} 个会话因当时活跃而被安全暂存，空闲后可一键合入或先在「免重启预览」查看内容。</span></div>
+          <div class="banner-lead">${icon('alert', 16)}<span>当前有 ${d.pendingConflictCount || 0} 个待确认冲突、${d.activeForkCount || 0} 个冲突副本等待处理，可对比步骤差异后一键保留或归档。</span></div>
+          <button class="btn btn--sm" type="button" data-nav="conflicts">去处理</button>
+        </div>
+      ` : ''}
+
+      ${(d?.busyStagedCount ?? d?.stagedCount ?? 0) > 0 ? `
+        <div class="banner banner--info">
+          <div class="banner-lead">${icon('alert', 16)}<span>有 ${d.busyStagedCount ?? d.stagedCount} 个活跃会话的常规更新已暂存，空闲后可一键合入或先在「免重启预览」查看内容。</span></div>
           <button class="btn btn--sm" type="button" data-action="apply-staged">合入暂存</button>
         </div>
       ` : ''}
@@ -655,18 +733,45 @@ function init() {
     `;
   }
 
+  function fmtPolicyBadge(c) {
+    if (c.policy === 'keep-winner') return '<span class="pill pill--ok"><span class="pill-dot"></span>自动选优</span>';
+    if (c.resolved) return '<span class="pill pill--ok"><span class="pill-dot"></span>已解决</span>';
+    if (c.policy === 'manual') return '<span class="pill pill--warn"><span class="pill-dot"></span>手动分叉</span>';
+    return '<span class="pill pill--warn"><span class="pill-dot"></span>待处理</span>';
+  }
+
+  function fmtResolution(res) {
+    if (res === 'auto-keep-winner') return '保留步数更多/更新的一端';
+    if (res === 'keep-original') return '保留主会话，副本已归档';
+    if (res === 'use-fork') return '改用副本覆盖主会话';
+    if (res === 'keep-both') return '转为独立分支保留';
+    if (res === 'manual-keep-local') return '手动保留本机版本';
+    if (res === 'manual-use-remote') return '手动应用远端版本';
+    if (res === 'manual-fork') return '手动保留双份';
+    return '';
+  }
+
   function renderConflicts() {
-    const staged = state.dashboard?.staged || [];
-    const conflicts = state.conflicts || [];
+    const ov = state.conflictOverview || {
+      pendingConflicts: [],
+      busyStaged: state.dashboard?.staged || [],
+      activeForks: [],
+      history: state.conflicts || [],
+    };
+    const pending = ov.pendingConflicts || [];
+    const forks = ov.activeForks || [];
+    const busyStaged = ov.busyStaged || [];
+    const history = ov.history || [];
 
     return `
       <div class="page-header">
         <div class="page-title-group">
-          <h1 class="page-title">暂存与冲突</h1>
-          <p class="page-subtitle">活跃会话更新会先进入暂存队列；离线分叉会话自动保留为 [冲突副本 - 设备名]，不会丢消息。</p>
+          <h1 class="page-title">冲突与暂存</h1>
+          <p class="page-subtitle">默认自动保留步数更多或更新的一端，失败方归档至 sync-trash/ 随时可恢复。</p>
         </div>
         <div class="header-actions">
-          <button class="btn btn--primary" type="button" data-action="apply-staged" ${staged.length ? '' : 'disabled'}>合入全部空闲暂存</button>
+          <button class="btn" type="button" data-action="refresh-conflicts" ${state.conflictsLoading ? 'disabled' : ''}>${icon('sync', 14)}刷新</button>
+          <button class="btn btn--primary" type="button" data-action="apply-staged" ${busyStaged.length ? '' : 'disabled'}>合入全部空闲暂存</button>
         </div>
       </div>
 
@@ -674,11 +779,71 @@ function init() {
 
       <section class="section">
         <div class="section-header">
-          <h2 class="section-title">暂存队列</h2>
-          <span class="section-meta tabular">${staged.length} 条</span>
+          <h2 class="section-title">待确认冲突</h2>
+          <span class="section-meta tabular">${pending.length} 条</span>
         </div>
         <div class="group">
-          ${staged.length ? staged.map((s) => `
+          ${pending.length ? pending.map((p) => `
+            <div class="row row--stack">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="row-label">${esc(p.title || p.conversationId)}</span>
+                <span class="pill pill--warn"><span class="pill-dot"></span>本机 ${p.localStepCount ?? '?'} 步 vs 远端 ${p.stepCount} 步</span>
+              </div>
+              <span class="row-desc mono">UUID：${esc(p.conversationId)} · 远端设备：${esc(p.updatedByName || 'remote')} · ${fmtTime(p.updatedAt || p.stagedAt)}</span>
+              <div class="conflict-actions">
+                <button class="btn btn--sm" type="button" data-compare-staged="${esc(p.conversationId)}">${icon('eye', 13)}对比差异</button>
+                <button class="btn btn--sm" type="button" data-resolve-staged="keep-local:${esc(p.conversationId)}" data-title="${esc(p.title || p.conversationId)}" ${state.resolveBusy ? 'disabled' : ''}>保留本地</button>
+                <button class="btn btn--sm btn--ghost-danger" type="button" data-resolve-staged="use-remote:${esc(p.conversationId)}" data-title="${esc(p.title || p.conversationId)}" ${state.resolveBusy ? 'disabled' : ''}>使用远端</button>
+                <button class="btn btn--sm" type="button" data-resolve-staged="fork:${esc(p.conversationId)}" data-title="${esc(p.title || p.conversationId)}" ${state.resolveBusy ? 'disabled' : ''}>保留双份</button>
+              </div>
+            </div>
+          `).join('') : `
+            <div class="empty-state">
+              ${icon('check', 22)}
+              <p class="empty-title">没有待确认冲突</p>
+              <p class="empty-desc">切换设置中的冲突策略为「手动确认」后，分叉会话会停在这里等待你选择。</p>
+            </div>
+          `}
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-header">
+          <h2 class="section-title">现有冲突副本</h2>
+          <span class="section-meta tabular">${forks.length} 条</span>
+        </div>
+        <div class="group">
+          ${forks.length ? forks.map((f) => `
+            <div class="row row--stack">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="row-label">${esc(f.forkTitle)}</span>
+                <span class="pill pill--warn"><span class="pill-dot"></span>${f.originalConversationId ? `主会话 ${f.originalSteps} 步 vs 副本 ${f.forkSteps} 步` : `副本 ${f.forkSteps} 步（未匹配主会话）`}</span>
+              </div>
+              <span class="row-desc mono">副本：${esc(f.forkConversationId)}${f.originalConversationId ? ` · 主会话：${esc(f.originalConversationId)}` : ''} · 来源：${esc(f.forkDeviceName)}</span>
+              <div class="conflict-actions">
+                <button class="btn btn--sm" type="button" data-compare-fork="${esc(f.forkConversationId)}" data-orig="${esc(f.originalConversationId || '')}">${icon('eye', 13)}对比差异</button>
+                <button class="btn btn--sm btn--ghost-danger" type="button" data-resolve-fork="keep-original:${esc(f.forkConversationId)}" data-orig="${esc(f.originalConversationId || '')}" data-title="${esc(f.forkTitle)}" ${state.resolveBusy ? 'disabled' : ''}>保留主会话</button>
+                <button class="btn btn--sm" type="button" data-resolve-fork="use-fork:${esc(f.forkConversationId)}" data-orig="${esc(f.originalConversationId || '')}" data-title="${esc(f.forkTitle)}" ${state.resolveBusy || !f.originalConversationId ? 'disabled' : ''}>改用副本</button>
+                <button class="btn btn--sm" type="button" data-resolve-fork="keep-both:${esc(f.forkConversationId)}" data-orig="${esc(f.originalConversationId || '')}" data-title="${esc(f.forkTitle)}" ${state.resolveBusy ? 'disabled' : ''}>转为独立分支</button>
+              </div>
+            </div>
+          `).join('') : `
+            <div class="empty-state">
+              ${icon('shield', 22)}
+              <p class="empty-title">侧边栏没有残留冲突副本</p>
+              <p class="empty-desc">如其他设备同步来 [冲突副本 - 设备名] 会话，也会自动汇聚到这里方便对比清理。</p>
+            </div>
+          `}
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-header">
+          <h2 class="section-title">暂存队列（活跃会话）</h2>
+          <span class="section-meta tabular">${busyStaged.length} 条</span>
+        </div>
+        <div class="group">
+          ${busyStaged.length ? busyStaged.map((s) => `
             <div class="row">
               <div class="row-main">
                 <span class="row-label">${esc(s.title || s.conversationId)}</span>
@@ -690,7 +855,7 @@ function init() {
             <div class="empty-state">
               ${icon('check', 22)}
               <p class="empty-title">暂存队列为空</p>
-              <p class="empty-desc">所有远端更新都已安全落盘到本地数据库与索引中。</p>
+              <p class="empty-desc">所有常规远端更新都已安全落盘到本地数据库与索引中。</p>
             </div>
           `}
         </div>
@@ -698,28 +863,132 @@ function init() {
 
       <section class="section">
         <div class="section-header">
-          <h2 class="section-title">冲突分叉历史</h2>
-          <span class="section-meta tabular">${conflicts.length} 条</span>
+          <h2 class="section-title">冲突历史与恢复</h2>
+          <span class="section-meta tabular">${history.length} 条</span>
         </div>
         <div class="group">
-          ${conflicts.length ? conflicts.slice().reverse().map((c) => `
+          ${history.length ? history.map((c) => `
             <div class="row row--stack">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                <span class="row-label">${esc(c.forkTitle || c.originalConversationId)}</span>
-                <span class="pill pill--warn"><span class="pill-dot"></span>胜出：${esc(c.winner)}（${c.localSteps} vs ${c.remoteSteps} 步）</span>
+                <span class="row-label">${esc(c.title || c.forkTitle || c.originalConversationId)}</span>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                  ${fmtPolicyBadge(c)}
+                  <span class="pill pill--idle"><span class="pill-dot"></span>胜出：${esc(c.winner)}（${c.localSteps} vs ${c.remoteSteps} 步）</span>
+                </div>
               </div>
-              <span class="row-desc mono">原会话：${esc(c.originalConversationId)} · 副本：${esc(c.forkConversationId)} · ${fmtTime(c.recordedAt)}</span>
-              ${c.trashPath ? `<span class="row-desc mono">旧本地备份：${esc(c.trashPath)}</span>` : ''}
+              <span class="row-desc mono">原会话：${esc(c.originalConversationId)}${c.forkConversationId ? ` · 副本：${esc(c.forkConversationId)}${c.forkStillExists ? '（存在）' : '（已清理）'}` : ''}${fmtResolution(c.resolution) ? ` · ${fmtResolution(c.resolution)}` : ''} · ${fmtTime(c.recordedAt)}</span>
+              ${c.trashPath ? `
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                  <span class="row-desc mono truncate" style="max-width:560px">备份：${esc(c.trashPath)}</span>
+                  ${c.trashExists ? `<button class="btn btn--sm" type="button" data-restore-trash="${esc(c.trashPath)}" ${state.resolveBusy ? 'disabled' : ''}>恢复为新会话</button>` : '<span class="row-desc">备份已过期清理</span>'}
+                </div>
+              ` : ''}
             </div>
           `).join('') : `
             <div class="empty-state">
               ${icon('shield', 22)}
               <p class="empty-title">暂无冲突记录</p>
-              <p class="empty-desc">两端分别聊不同会话或顺序续聊都不会产生冲突；即便离线同时改同一条会话，也会自动克隆为副本保留双分支。</p>
+              <p class="empty-desc">两端分别聊不同会话或顺序续聊都不会产生冲突；遇到真正分叉时也会记录在这里并提供一键恢复。</p>
             </div>
           `}
         </div>
       </section>
+    `;
+  }
+
+  function renderCompareDialog() {
+    if (!state.compareOpen) return '';
+    const d = state.compareData;
+    const t = state.compareTarget;
+    const diff = d?.diff;
+    let diffText = '';
+    if (diff) {
+      if (diff.isAPrefixOfB && diff.stepsB > diff.stepsA) diffText = `左侧是右侧的前缀（前 ${diff.commonPrefix} 步相同）`;
+      else if (diff.isBPrefixOfA && diff.stepsA >= diff.stepsB) diffText = `右侧是左侧的前缀（前 ${diff.commonPrefix} 步相同）`;
+      else if (diff.commonPrefix === 0 && diff.matchingSteps > 0) diffText = `前 0 步连续一致（可能经过上下文压缩，其中 ${diff.matchingSteps} 步内容一致）`;
+      else diffText = `共同前缀 ${diff.commonPrefix} 步 · 分叉尾部 ${diff.diffTail} 步`;
+    }
+
+    const renderCol = (side) => `
+      <div class="compare-col">
+        <div class="compare-col-head">
+          <span class="row-label truncate">${esc(side?.label || '')} · ${esc(side?.deviceName || '')}</span>
+          <span class="row-desc tabular">${side?.stepCount ?? 0} 步 · ${fmtTime(side?.lastModifiedTime)}</span>
+        </div>
+        <div class="compare-msgs">
+          ${side?.messages?.length ? side.messages.map((m) => `
+            <div class="msg-bubble ${m.role === 'user' ? 'msg-bubble--user' : ''}">
+              <span class="msg-role">${m.role === 'user' ? '用户' : '助手'}${m.createdAt ? ` · ${fmtTime(m.createdAt)}` : ''}</span>
+              <p class="msg-text">${esc(m.content)}</p>
+            </div>
+          `).join('') : '<p class="row-desc">暂无 transcript 消息预览</p>'}
+        </div>
+      </div>
+    `;
+
+    let footActions = '<button class="btn" type="button" data-close-compare>关闭</button>';
+    if (d && t?.kind === 'staged') {
+      footActions = `
+        <button class="btn" type="button" data-close-compare>关闭</button>
+        <button class="btn" type="button" data-resolve-staged="fork:${esc(t.cid)}" data-title="${esc(d.left?.title || t.cid)}">保留双份</button>
+        <button class="btn" type="button" data-resolve-staged="keep-local:${esc(t.cid)}" data-title="${esc(d.left?.title || t.cid)}">保留本地</button>
+        <button class="btn btn--danger" type="button" data-resolve-staged="use-remote:${esc(t.cid)}" data-title="${esc(d.left?.title || t.cid)}">使用远端</button>
+      `;
+    } else if (d && t?.kind === 'fork') {
+      footActions = `
+        <button class="btn" type="button" data-close-compare>关闭</button>
+        <button class="btn" type="button" data-resolve-fork="keep-both:${esc(t.forkCid)}" data-orig="${esc(d.left?.conversationId || '')}" data-title="${esc(d.right?.title || t.forkCid)}">转为独立分支</button>
+        <button class="btn" type="button" data-resolve-fork="use-fork:${esc(t.forkCid)}" data-orig="${esc(d.left?.conversationId || '')}" data-title="${esc(d.right?.title || t.forkCid)}" ${d.left?.conversationId ? '' : 'disabled'}>改用副本</button>
+        <button class="btn btn--danger" type="button" data-resolve-fork="keep-original:${esc(t.forkCid)}" data-orig="${esc(d.left?.conversationId || '')}" data-title="${esc(d.right?.title || t.forkCid)}">保留主会话</button>
+      `;
+    }
+
+    return `
+      <dialog class="sheet sheet--wide" id="compare-dialog" aria-labelledby="compare-title">
+        <div class="sheet-head">
+          <h2 class="sheet-title" id="compare-title">${esc(d?.left?.title || '对比会话差异')}</h2>
+          <button class="icon-btn" type="button" data-close-compare aria-label="关闭">${icon('x', 16)}</button>
+        </div>
+        <div class="sheet-body">
+          ${state.compareLoading ? `
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <div class="skeleton" style="width:55%"></div>
+              <div class="skeleton" style="width:90%;height:120px"></div>
+            </div>
+          ` : d ? `
+            <div style="display:flex;flex-direction:column;gap:12px">
+              <div class="banner banner--info">
+                <div class="banner-lead">${icon('layers', 15)}<span>${esc(diffText)}</span></div>
+              </div>
+              <div class="compare-grid">
+                ${renderCol(d.left)}
+                ${renderCol(d.right)}
+              </div>
+            </div>
+          ` : '<p class="row-desc">未能读取对比内容。</p>'}
+        </div>
+        <div class="sheet-foot">${footActions}</div>
+      </dialog>
+    `;
+  }
+
+  function renderConfirmDialog() {
+    const c = state.confirmState;
+    if (!c) return '';
+    return `
+      <dialog class="sheet" id="resolve-confirm-dialog" aria-labelledby="confirm-title">
+        <div class="sheet-head">
+          <h2 class="sheet-title" id="confirm-title">${esc(c.title)}</h2>
+          <button class="icon-btn" type="button" data-cancel-confirm aria-label="关闭">${icon('x', 16)}</button>
+        </div>
+        <div class="sheet-body">
+          <p style="margin:0">${esc(c.message)}</p>
+        </div>
+        <div class="sheet-foot">
+          <button class="btn" type="button" data-cancel-confirm>取消</button>
+          <button class="btn btn--danger" type="button" data-exec-confirm ${state.resolveBusy ? 'disabled' : ''}>${state.resolveBusy ? '处理中…' : esc(c.confirmLabel || '确认执行')}</button>
+        </div>
+      </dialog>
     `;
   }
 
@@ -866,6 +1135,17 @@ function init() {
               ${['core', 'standard', 'full'].map((p) => `<button class="seg-btn" type="button" data-set-profile="${p}" aria-pressed="${f.profile === p ? 'true' : 'false'}">${p}</button>`).join('')}
             </div>
           </div>
+          <div class="row row--stack">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+              <div class="row-main">
+                <span class="row-label">冲突处理策略</span>
+                <span class="row-desc">智能选优：保留步数更多/更新端，失败方归档到 sync-trash/；手动确认：暂存等你对比决定；自动分叉：生成 [冲突副本]。</span>
+              </div>
+              <div class="segmented" role="group" aria-label="冲突处理策略">
+                ${[['keep-winner', '智能选优'], ['manual', '手动确认'], ['fork', '自动分叉']].map(([v, label]) => `<button class="seg-btn" type="button" data-set-policy="${v}" aria-pressed="${(f.conflictPolicy || 'keep-winner') === v ? 'true' : 'false'}">${label}</button>`).join('')}
+              </div>
+            </div>
+          </div>
           <div class="row">
             <div class="row-main"><span class="row-label">并发数</span></div>
             <input class="input input--narrow tabular" type="number" min="1" max="8" id="cfg-concurrency" value="${esc(f.concurrency ?? 4)}" aria-label="并发数">
@@ -939,6 +1219,8 @@ function init() {
         ${renderSidebar()}
         <main class="main"><div class="view">${body}</div></main>
       </div>
+      ${renderCompareDialog()}
+      ${renderConfirmDialog()}
     `;
     bindEvents();
   }
@@ -960,6 +1242,7 @@ function init() {
     root.querySelector('[data-dismiss-notice]')?.addEventListener('click', () => { state.notice = null; render(); });
     root.querySelector('[data-action="refresh-dash"]')?.addEventListener('click', () => refreshDashboard(false));
     root.querySelector('[data-action="refresh-convs"]')?.addEventListener('click', () => loadConversations());
+    root.querySelector('[data-action="refresh-conflicts"]')?.addEventListener('click', () => loadConflicts());
     root.querySelector('[data-action="apply-staged"]')?.addEventListener('click', () => applyAllStaged());
     root.querySelector('[data-action="discover-git"]')?.addEventListener('click', () => loadPaths(true));
     root.querySelector('[data-action="clear-lock"]')?.addEventListener('click', () => clearActiveLock());
@@ -1029,6 +1312,130 @@ function init() {
         state.form = { ...state.form, profile: el.getAttribute('data-set-profile') };
         render();
       });
+    });
+
+    root.querySelectorAll('[data-set-policy]').forEach((el) => {
+      el.addEventListener('click', () => {
+        state.form = { ...state.form, conflictPolicy: el.getAttribute('data-set-policy') };
+        render();
+      });
+    });
+
+    root.querySelectorAll('[data-compare-staged]').forEach((el) => {
+      el.addEventListener('click', () => openCompare({ kind: 'staged', cid: el.getAttribute('data-compare-staged') }));
+    });
+    root.querySelectorAll('[data-compare-fork]').forEach((el) => {
+      el.addEventListener('click', () => openCompare({
+        kind: 'fork',
+        forkCid: el.getAttribute('data-compare-fork'),
+        originalCid: el.getAttribute('data-orig') || null,
+      }));
+    });
+    root.querySelectorAll('[data-resolve-fork]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const [action, forkCid] = (el.getAttribute('data-resolve-fork') || '').split(':');
+        const originalCid = el.getAttribute('data-orig') || undefined;
+        const title = el.getAttribute('data-title') || forkCid;
+        if (action === 'keep-both') {
+          requestResolveAction({
+            skipConfirm: true,
+            payload: { kind: 'fork', forkCid, originalCid, action },
+            successText: `已将「${title}」转为独立分支。`,
+          });
+        } else if (action === 'keep-original') {
+          requestResolveAction({
+            title: '确认保留主会话？',
+            message: `冲突副本「${title}」会被移动到 sync-trash/ 归档并从侧边栏移除（同时尝试向远端推送删除墓碑）。后续可在冲突历史里随时恢复为新会话。`,
+            confirmLabel: '归档副本',
+            payload: { kind: 'fork', forkCid, originalCid, action },
+            successText: `已归档冲突副本「${title}」。`,
+          });
+        } else if (action === 'use-fork') {
+          requestResolveAction({
+            title: '确认改用副本覆盖主会话？',
+            message: `原主会话和「${title}」都会先备份到 sync-trash/，再用副本内容替换主会话并归档副本。`,
+            confirmLabel: '改用副本',
+            payload: { kind: 'fork', forkCid, originalCid, action },
+            successText: `已用「${title}」替换主会话。`,
+          });
+        }
+      });
+    });
+    root.querySelectorAll('[data-resolve-staged]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const [choice, cid] = (el.getAttribute('data-resolve-staged') || '').split(':');
+        const title = el.getAttribute('data-title') || cid;
+        if (choice === 'fork') {
+          requestResolveAction({
+            skipConfirm: true,
+            payload: { kind: 'staged', cid, choice },
+            successText: `已为「${title}」保留双份（原分支克隆为冲突副本）。`,
+          });
+        } else if (choice === 'keep-local') {
+          requestResolveAction({
+            title: '确认保留本地版本？',
+            message: `远端暂存版本「${title}」会先归档到 sync-trash/，本地版本会推送覆盖远端。`,
+            confirmLabel: '保留本地',
+            payload: { kind: 'staged', cid, choice },
+            successText: `已保留本地版本「${title}」。`,
+          });
+        } else if (choice === 'use-remote') {
+          requestResolveAction({
+            title: '确认使用远端版本？',
+            message: `本地会话「${title}」会先备份到 sync-trash/，再用远端暂存版本覆盖本地。`,
+            confirmLabel: '使用远端',
+            payload: { kind: 'staged', cid, choice },
+            successText: `已应用远端版本「${title}」。`,
+          });
+        }
+      });
+    });
+    root.querySelectorAll('[data-restore-trash]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const trashPath = el.getAttribute('data-restore-trash');
+        requestResolveAction({
+          skipConfirm: true,
+          payload: { kind: 'restore', trashPath },
+          successText: '已从回收站恢复为新会话（前缀 [已恢复分支]）。',
+        });
+      });
+    });
+
+    const compareDlg = document.getElementById('compare-dialog');
+    if (compareDlg && typeof compareDlg.showModal === 'function' && !compareDlg.open) {
+      compareDlg.showModal();
+      compareDlg.addEventListener('cancel', (e) => {
+        e.preventDefault();
+        state.compareOpen = false;
+        state.compareData = null;
+        render();
+      });
+    }
+    root.querySelectorAll('[data-close-compare]').forEach((el) => {
+      el.addEventListener('click', () => {
+        state.compareOpen = false;
+        state.compareData = null;
+        render();
+      });
+    });
+
+    const confirmDlg = document.getElementById('resolve-confirm-dialog');
+    if (confirmDlg && typeof confirmDlg.showModal === 'function' && !confirmDlg.open) {
+      confirmDlg.showModal();
+      confirmDlg.addEventListener('cancel', (e) => {
+        e.preventDefault();
+        state.confirmState = null;
+        render();
+      });
+    }
+    root.querySelectorAll('[data-cancel-confirm]').forEach((el) => {
+      el.addEventListener('click', () => {
+        state.confirmState = null;
+        render();
+      });
+    });
+    root.querySelector('[data-exec-confirm]')?.addEventListener('click', () => {
+      if (state.confirmState) executeResolve(state.confirmState.payload, state.confirmState.successText);
     });
 
     const syncInputs = () => {

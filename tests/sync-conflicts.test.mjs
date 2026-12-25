@@ -4,6 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import {
+  compareConflictPair,
+  listConflictOverview,
+  resolveForkConversation,
+  resolveStagedConflict,
+  restoreArchivedConflict,
+} from '../plugins/agy-chat-sync/lib/conflict-resolver.mjs';
 import { applyStaged, peekConversation, runSync } from '../plugins/agy-chat-sync/lib/sync-engine.mjs';
 import { ensureSummariesDbSchema, readAnnotationFile, readLocalSummaryRow, writeAnnotationFile } from '../shared/local-index.mjs';
 import { extractMetadataInfo, parseAgyhubSummaries, encodeFields, WIRE_LEN, WIRE_VARINT } from '../shared/protobuf-wire.mjs';
@@ -200,8 +207,8 @@ test('2-device simulation: union merge, path mapping, fast-forward, fork-on-conf
     appendSteps(mac, cidA, ['mac-branch-1'], '2026-12-19T10:20:00.000Z'); // 5 steps (loser)
     appendSteps(win, cidA, ['win-branch-1', 'win-branch-2'], '2026-12-19T10:21:00.000Z'); // 6 steps (winner)
 
-    await syncAs(win, remoteDir); // pushes 6-step winner first
-    const rMacConflict = await syncAs(mac, remoteDir); // detects divergence!
+    await syncAs(win, remoteDir, { conflictPolicy: 'fork' }); // pushes 6-step winner first
+    const rMacConflict = await syncAs(mac, remoteDir, { conflictPolicy: 'fork' }); // detects divergence!
     assert.equal(rMacConflict.conflicts, 1);
     const forkAction = rMacConflict.actions.find((a) => a.action === 'forked-conflict');
     assert.ok(forkAction);
@@ -267,6 +274,266 @@ test('2-device simulation: union merge, path mapping, fast-forward, fork-on-conf
       const applied = await applyStaged({ agyDataDir: win.agyDir, configOverrides: { ...win.cfg, walQuietSec: 0 } });
       assert.equal(applied.results[0].action, 'applied');
       assert.equal((await readConversationLogicalStats(path.join(win.agyDir, 'conversations', `${cidB}.db`))).stepCount, 2);
+    } finally {
+      if (prevPd === undefined) delete process.env.PLUGIN_DATA;
+      else process.env.PLUGIN_DATA = prevPd;
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('step-prefix fast-forward resolves cleanly with zero conflict', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sync-prefix-ff-'));
+  try {
+    const remoteDir = path.join(root, 'remote');
+    const mac = makeDevice(root, 'MacBook', '/Users/alice', { proj: '/Users/alice/Desktop/proj' });
+    const win = makeDevice(root, 'WindowsPC', 'C:/Users/Alice', { proj: 'D:/Code/proj' });
+    const cid = '30000000-0000-4000-8000-000000000001';
+
+    seedConversation(mac, cid, { title: 'Prefix FF', steps: ['s0', 's1'], workspaceUri: 'file:///Users/alice/Desktop/proj', lastModifiedTime: '2026-12-20T10:00:00.000Z' });
+    await syncAs(mac, remoteDir);
+    await syncAs(win, remoteDir);
+
+    // Mac pushes s2; Windows independently has identical s2 plus s3 -> prefix fast-forward push!
+    appendSteps(mac, cid, ['s2'], '2026-12-20T10:05:00.000Z');
+    await syncAs(mac, remoteDir);
+    appendSteps(win, cid, ['s2', 's3'], '2026-12-20T10:06:00.000Z');
+
+    const rWin = await syncAs(win, remoteDir);
+    assert.equal(rWin.conflicts, 0);
+    assert.equal(rWin.pushed, 1);
+    assert.equal(rWin.actions[0].action, 'pushed-prefix-ff');
+
+    // Now Mac pulls win's longer prefix without conflict (add different local metadata/step check via pulled-prefix-ff)
+    appendSteps(mac, cid, ['s3'], '2026-12-20T10:07:00.000Z');
+    appendSteps(win, cid, ['s4'], '2026-12-20T10:08:00.000Z');
+    await syncAs(win, remoteDir);
+    const rMac = await syncAs(mac, remoteDir);
+    assert.equal(rMac.conflicts, 0);
+    assert.equal(rMac.pulled, 1);
+    assert.equal(rMac.actions[0].action, 'pulled-prefix-ff');
+    assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${cid}.db`))).stepCount, 5);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('keep-winner default archives loser without fork and restores archived branch safely', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sync-keep-winner-'));
+  try {
+    const remoteDir = path.join(root, 'remote');
+    const mac = makeDevice(root, 'MacBook', '/Users/alice', { proj: '/Users/alice/Desktop/proj' });
+    const win = makeDevice(root, 'WindowsPC', 'C:/Users/Alice', { proj: 'D:/Code/proj' });
+    const cid = '30000000-0000-4000-8000-000000000002';
+
+    seedConversation(mac, cid, { title: 'Keep Winner Chat', steps: ['base-0', 'base-1'], workspaceUri: 'file:///Users/alice/Desktop/proj', lastModifiedTime: '2026-12-20T10:00:00.000Z' });
+    await syncAs(mac, remoteDir);
+    await syncAs(win, remoteDir);
+
+    // Diverge: Win has 4 steps (winner), Mac has 3 steps (loser)
+    appendSteps(mac, cid, ['mac-div'], '2026-12-20T10:10:00.000Z');
+    appendSteps(win, cid, ['win-div-1', 'win-div-2'], '2026-12-20T10:11:00.000Z');
+    await syncAs(win, remoteDir);
+
+    // Default policy is keep-winner (no override)
+    const rMac = await syncAs(mac, remoteDir);
+    assert.equal(rMac.conflicts, 1);
+    const keepAction = rMac.actions.find((a) => a.action === 'resolved-keep-winner');
+    assert.ok(keepAction);
+    assert.equal(keepAction.winner, 'remote');
+    assert.equal(keepAction.policy, 'keep-winner');
+    assert.equal(keepAction.resolved, true);
+    assert.equal(keepAction.forkConversationId, null);
+    assert.ok(keepAction.trashPath && fs.existsSync(keepAction.trashPath));
+    assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${cid}.db`))).stepCount, 4);
+
+    // Test local-wins archiving remote bundle too
+    appendSteps(mac, cid, ['mac-win-1', 'mac-win-2'], '2026-12-20T10:20:00.000Z'); // 6 steps
+    appendSteps(win, cid, ['win-lose-1'], '2026-12-20T10:21:00.000Z'); // 5 steps
+    await syncAs(win, remoteDir);
+    const rMacLocalWin = await syncAs(mac, remoteDir);
+    const localKeepAction = rMacLocalWin.actions.find((a) => a.action === 'resolved-keep-winner');
+    assert.ok(localKeepAction);
+    assert.equal(localKeepAction.winner, 'local');
+    assert.ok(localKeepAction.trashPath && fs.existsSync(localKeepAction.trashPath));
+
+    const prevPd = process.env.PLUGIN_DATA;
+    process.env.PLUGIN_DATA = mac.pluginData;
+    try {
+      const overview = await listConflictOverview(mac.agyDir);
+      assert.equal(overview.activeForks.length, 0);
+      assert.equal(overview.history.length, 2);
+      assert.equal(overview.history[0].trashExists, true);
+      assert.equal(overview.history[1].trashExists, true);
+
+      // Path traversal outside sync-trash must be rejected
+      await assert.rejects(
+        () => restoreArchivedConflict(mac.agyDir, { trashPath: root }),
+        /sync-trash/,
+      );
+
+      // Restore losing local branch (3 steps) as a new "[已恢复分支]" conversation
+      const restoredLocal = await restoreArchivedConflict(mac.agyDir, { trashPath: keepAction.trashPath });
+      assert.match(restoredLocal.title, /^\[已恢复分支\]/);
+      assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${restoredLocal.restoredConversationId}.db`))).stepCount, 3);
+
+      // Restore losing remote branch (5 steps) as a new "[已恢复分支]" conversation
+      const restoredRemote = await restoreArchivedConflict(mac.agyDir, { trashPath: localKeepAction.trashPath });
+      assert.match(restoredRemote.title, /^\[已恢复分支\]/);
+      assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${restoredRemote.restoredConversationId}.db`))).stepCount, 5);
+    } finally {
+      if (prevPd === undefined) delete process.env.PLUGIN_DATA;
+      else process.env.PLUGIN_DATA = prevPd;
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('manual policy stages, skips apply-staged, compares, and resolves conflicts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sync-manual-'));
+  try {
+    const remoteDir = path.join(root, 'remote');
+    const mac = makeDevice(root, 'MacBook', '/Users/alice', { proj: '/Users/alice/Desktop/proj' });
+    const win = makeDevice(root, 'WindowsPC', 'C:/Users/Alice', { proj: 'D:/Code/proj' });
+    const cidA = '30000000-0000-4000-8000-000000000010';
+    const cidB = '30000000-0000-4000-8000-000000000011';
+    const cidC = '30000000-0000-4000-8000-000000000012';
+
+    for (const [cid, title] of [[cidA, 'Manual Keep Local'], [cidB, 'Manual Use Remote'], [cidC, 'Manual Fork']]) {
+      seedConversation(mac, cid, { title, steps: ['init'], workspaceUri: 'file:///Users/alice/Desktop/proj', lastModifiedTime: '2026-12-20T10:00:00.000Z' });
+    }
+    await syncAs(mac, remoteDir);
+    await syncAs(win, remoteDir);
+
+    for (const cid of [cidA, cidB, cidC]) {
+      appendSteps(mac, cid, ['mac-edit'], '2026-12-20T10:10:00.000Z');
+      appendSteps(win, cid, ['win-edit-1', 'win-edit-2'], '2026-12-20T10:11:00.000Z');
+    }
+    await syncAs(win, remoteDir);
+    const rMac = await syncAs(mac, remoteDir, { conflictPolicy: 'manual' });
+    assert.equal(rMac.conflicts, 3);
+    assert.equal(rMac.staged, 3);
+    assert.ok(rMac.actions.every((a) => a.action === 'conflict-staged-manual'));
+
+    const prevPd = process.env.PLUGIN_DATA;
+    process.env.PLUGIN_DATA = mac.pluginData;
+    try {
+      // applyStaged must skip manual-review items
+      const applied = await applyStaged({ agyDataDir: mac.agyDir, configOverrides: mac.cfg });
+      assert.equal(applied.results.length, 3);
+      assert.ok(applied.results.every((r) => r.action === 'needs-manual-review'));
+
+      const cmp = await compareConflictPair(mac.agyDir, { stagedCid: cidA, tail: 5 });
+      assert.equal(cmp.kind, 'staged');
+      assert.equal(cmp.diff.commonPrefix, 1);
+      assert.equal(cmp.left.stepCount, 2);
+      assert.equal(cmp.right.stepCount, 3);
+
+      // Resolve A: keep-local
+      const resA = await resolveStagedConflict(mac.agyDir, { cid: cidA, choice: 'keep-local', cfg: { ...mac.cfg, remote: `local:${remoteDir}` } });
+      assert.equal(resA.ok, true);
+      assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${cidA}.db`))).stepCount, 2);
+      assert.ok(resA.trashPath && fs.existsSync(resA.trashPath));
+
+      // Resolve B: use-remote
+      const resB = await resolveStagedConflict(mac.agyDir, { cid: cidB, choice: 'use-remote', cfg: { ...mac.cfg, remote: `local:${remoteDir}` } });
+      assert.equal(resB.ok, true);
+      assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${cidB}.db`))).stepCount, 3);
+      assert.ok(resB.trashPath && fs.existsSync(resB.trashPath));
+
+      // Resolve C: fork
+      const resC = await resolveStagedConflict(mac.agyDir, { cid: cidC, choice: 'fork', cfg: { ...mac.cfg, remote: `local:${remoteDir}` } });
+      assert.equal(resC.ok, true);
+      assert.ok(resC.forkConversationId);
+      assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${cidC}.db`))).stepCount, 3);
+      assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${resC.forkConversationId}.db`))).stepCount, 2);
+    } finally {
+      if (prevPd === undefined) delete process.env.PLUGIN_DATA;
+      else process.env.PLUGIN_DATA = prevPd;
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('listConflictOverview matches synced forks and resolveForkConversation handles keep-both, keep-original, and use-fork', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-sync-fork-resolve-'));
+  try {
+    const remoteDir = path.join(root, 'remote');
+    const mac = makeDevice(root, 'MacBook', '/Users/alice', { proj: '/Users/alice/Desktop/proj' });
+    const win = makeDevice(root, 'WindowsPC', 'C:/Users/Alice', { proj: 'D:/Code/proj' });
+    const orig1 = '40000000-0000-4000-8000-000000000001';
+    const fork1 = '40000000-0000-4000-8000-000000000011';
+    const orig2 = '40000000-0000-4000-8000-000000000002';
+    const fork2 = '40000000-0000-4000-8000-000000000012';
+    const orig3 = '40000000-0000-4000-8000-000000000003';
+    const fork3 = '40000000-0000-4000-8000-000000000013';
+
+    // Simulate forks created on the other machine (not present in Mac's conflicts.json)
+    seedConversation(mac, orig1, { title: 'Fork Keep Both', steps: ['a0', 'a1'], workspaceUri: 'file:///Users/alice/Desktop/proj' });
+    seedConversation(mac, fork1, { title: '[冲突副本 - WindowsPC] Fork Keep Both', steps: ['a0', 'b1'], workspaceUri: 'file:///Users/alice/Desktop/proj' });
+
+    seedConversation(mac, orig2, { title: 'Fork Keep Orig', steps: ['c0', 'c1', 'c2'], workspaceUri: 'file:///Users/alice/Desktop/proj' });
+    seedConversation(mac, fork2, { title: '[冲突副本 - WindowsPC] Fork Keep Orig', steps: ['c0', 'd1'], workspaceUri: 'file:///Users/alice/Desktop/proj' });
+
+    seedConversation(mac, orig3, { title: 'Fork Use Fork', steps: ['e0', 'e1'], workspaceUri: 'file:///Users/alice/Desktop/proj' });
+    seedConversation(mac, fork3, { title: '[冲突副本 - WindowsPC] Fork Use Fork', steps: ['e0', 'f1', 'f2', 'f3'], workspaceUri: 'file:///Users/alice/Desktop/proj' });
+
+    await syncAs(mac, remoteDir);
+    await syncAs(win, remoteDir);
+
+    const prevPd = process.env.PLUGIN_DATA;
+    process.env.PLUGIN_DATA = mac.pluginData;
+    try {
+      const ov = await listConflictOverview(mac.agyDir);
+      assert.equal(ov.activeForks.length, 3);
+      assert.ok(ov.activeForks.every((f) => f.matchedBy === 'title-match'));
+
+      const cmp = await compareConflictPair(mac.agyDir, { originalCid: orig3, forkCid: fork3, tail: 5 });
+      assert.equal(cmp.kind, 'fork');
+      assert.equal(cmp.diff.commonPrefix, 1);
+      assert.equal(cmp.left.stepCount, 2);
+      assert.equal(cmp.right.stepCount, 4);
+
+      const resBoth = await resolveForkConversation(mac.agyDir, {
+        originalCid: orig1,
+        forkCid: fork1,
+        action: 'keep-both',
+        cfg: { ...mac.cfg, remote: `local:${remoteDir}` },
+      });
+      assert.match(resBoth.newTitle, /^\[独立分支\]/);
+      assert.equal((await listConflictOverview(mac.agyDir)).activeForks.length, 2);
+
+      const resOrig = await resolveForkConversation(mac.agyDir, {
+        originalCid: orig2,
+        forkCid: fork2,
+        action: 'keep-original',
+        cfg: { ...mac.cfg, remote: `local:${remoteDir}` },
+      });
+      assert.equal(resOrig.tombstonePushed, true);
+      assert.equal(fs.existsSync(path.join(mac.agyDir, 'conversations', `${fork2}.db`)), false);
+      assert.ok(resOrig.trashPath && fs.existsSync(resOrig.trashPath));
+
+      const resUse = await resolveForkConversation(mac.agyDir, {
+        originalCid: orig3,
+        forkCid: fork3,
+        action: 'use-fork',
+        cfg: { ...mac.cfg, remote: `local:${remoteDir}` },
+      });
+      assert.equal(resUse.tombstonePushed, true);
+      assert.equal(fs.existsSync(path.join(mac.agyDir, 'conversations', `${fork3}.db`)), false);
+      assert.equal((await readConversationLogicalStats(path.join(mac.agyDir, 'conversations', `${orig3}.db`))).stepCount, 4);
+      assert.equal(readAnnotationFile(mac.agyDir, orig3).parsed.title, 'Fork Use Fork');
+      assert.equal((await listConflictOverview(mac.agyDir)).activeForks.length, 0);
+
+      // Tombstones propagate cleanly to Windows
+      const rWin = await syncAs(win, remoteDir);
+      assert.equal(rWin.deletedLocal, 2);
+      assert.equal(fs.existsSync(path.join(win.agyDir, 'conversations', `${fork2}.db`)), false);
+      assert.equal(fs.existsSync(path.join(win.agyDir, 'conversations', `${fork3}.db`)), false);
+      assert.equal((await readConversationLogicalStats(path.join(win.agyDir, 'conversations', `${orig3}.db`))).stepCount, 4);
     } finally {
       if (prevPd === undefined) delete process.env.PLUGIN_DATA;
       else process.env.PLUGIN_DATA = prevPd;

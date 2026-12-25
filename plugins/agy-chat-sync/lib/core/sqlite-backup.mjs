@@ -415,3 +415,62 @@ export function getSqliteAvailability() {
     python3: spawnSync('python3', ['--version'], { encoding: 'utf8' }).status === 0,
   }));
 }
+
+async function readStepPrefixHashes(dbPath) {
+  if (!dbPath || !fs.existsSync(dbPath)) return [];
+  const db = await openSqliteReadOnly(dbPath);
+  try {
+    if (!tableExists(db, 'steps')) return [];
+    const hashes = [];
+    const stmt = db.prepare('SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx;');
+    for (const row of stmt.iterate()) {
+      const h = crypto.createHash('sha256');
+      h.update(`${row.idx}|${row.step_type}|${row.status}|`);
+      if (row.step_payload instanceof Uint8Array || Buffer.isBuffer(row.step_payload)) {
+        h.update(row.step_payload);
+      } else if (typeof row.step_payload === 'string') {
+        h.update(row.step_payload, 'utf8');
+      } else if (row.step_payload !== null && row.step_payload !== undefined) {
+        h.update(String(row.step_payload), 'utf8');
+      }
+      hashes.push(h.digest('hex').slice(0, 16));
+    }
+    return hashes;
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Compares ordered step hashes between two conversation SQLite DBs to detect
+ * clean prefix fast-forwards vs true step divergence.
+ */
+export async function compareConversationStepPrefixes(dbPathA, dbPathB) {
+  const [hashesA, hashesB] = await Promise.all([
+    readStepPrefixHashes(dbPathA),
+    readStepPrefixHashes(dbPathB),
+  ]);
+  const stepsA = hashesA.length;
+  const stepsB = hashesB.length;
+  const minLen = Math.min(stepsA, stepsB);
+
+  let commonPrefix = 0;
+  while (commonPrefix < minLen && hashesA[commonPrefix] === hashesB[commonPrefix]) {
+    commonPrefix++;
+  }
+  let matchingSteps = commonPrefix;
+  for (let i = commonPrefix; i < minLen; i++) {
+    if (hashesA[i] === hashesB[i]) matchingSteps++;
+  }
+
+  return {
+    stepsA,
+    stepsB,
+    commonPrefix,
+    minLen,
+    matchingSteps,
+    diffTail: minLen - commonPrefix,
+    isAPrefixOfB: commonPrefix === stepsA,
+    isBPrefixOfA: commonPrefix === stepsB,
+  };
+}

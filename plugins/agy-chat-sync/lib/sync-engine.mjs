@@ -36,12 +36,13 @@ import {
 import { rewriteRawSummary, rewriteTrajectoryMetadata } from './core/protobuf-wire.mjs';
 import { createTransport } from './core/rclone-transport.mjs';
 import {
+  compareConversationStepPrefixes,
   openSqliteReadWrite,
   replaceIdleSqliteAtomically,
   verifySqliteIntegrity,
 } from './core/sqlite-backup.mjs';
-import { acquireLock, getStagingDir, getSyncDataDir, getTrashDir, loadConfig } from './config.mjs';
-import { cloneAsConflictCopy, moveConversationToTrash } from './conflict-fork.mjs';
+import { acquireLock, CONFLICT_POLICIES, getStagingDir, getSyncDataDir, getTrashDir, loadConfig } from './config.mjs';
+import { archiveExtractedBundleToTrash, cloneAsConflictCopy, moveConversationToTrash } from './conflict-fork.mjs';
 import {
   clearRemoteLease,
   isConversationBusyLocally,
@@ -57,9 +58,10 @@ import {
   saveSyncState,
 } from './state-store.mjs';
 
-const PROTOCOL_VERSION = 1;
+export const SYNC_PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = SYNC_PROTOCOL_VERSION;
 
-function copyDirRecursive(src, dst) {
+export function copyDirRecursive(src, dst) {
   if (!fs.existsSync(src)) return;
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
@@ -105,7 +107,7 @@ function restoreConversationFromTrash(agyDataDir, cid, trashPath) {
   return true;
 }
 
-function removeLocalConversationFiles(agyDataDir, cid) {
+export function removeLocalConversationFiles(agyDataDir, cid) {
   const paths = getAgyPaths(agyDataDir);
   for (const suffix of ['', '-wal', '-shm']) {
     const p = `${paths.conversationDb(cid)}${suffix}`;
@@ -124,7 +126,7 @@ function removeLocalConversationFiles(agyDataDir, cid) {
   }
 }
 
-function parseMs(ts) {
+export function parseMs(ts) {
   const n = Date.parse(ts || '');
   return Number.isFinite(n) ? n : 0;
 }
@@ -169,7 +171,7 @@ async function ensureProtocol(transport) {
   }
 }
 
-async function pushLocalConversation(transport, agyDataDir, cid, fp, prevRemote, cfg, pathCtx, tempDir) {
+export async function pushLocalConversation(transport, agyDataDir, cid, fp, prevRemote, cfg, pathCtx, tempDir) {
   const tarPath = path.join(tempDir, `${cid}.tar.gz`);
   let res;
   try {
@@ -217,7 +219,7 @@ async function pushLocalConversation(transport, agyDataDir, cid, fp, prevRemote,
   }
 }
 
-async function downloadAndVerifyBundle(transport, remoteIdx, destDir) {
+export async function downloadAndVerifyBundle(transport, remoteIdx, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   const bundlePath = path.join(destDir, 'bundle.tar.gz');
   await transport.downloadFileAsync(remoteIdx.blobRel, bundlePath);
@@ -272,7 +274,7 @@ async function saveToStaging(cid, remoteIdx, bundlePath, reason) {
   return stageDir;
 }
 
-function stageJournalBundle(syncDataDir, cid, srcBundlePath) {
+export function stageJournalBundle(syncDataDir, cid, srcBundlePath) {
   const tmpRoot = getManagedTempRoot(syncDataDir);
   fs.mkdirSync(tmpRoot, { recursive: true });
   const dst = path.join(tmpRoot, `journal-bundle-${cid}.tar.gz`);
@@ -280,7 +282,7 @@ function stageJournalBundle(syncDataDir, cid, srcBundlePath) {
   return dst;
 }
 
-function removeFileQuiet(filePath) {
+export function removeFileQuiet(filePath) {
   if (!filePath) return;
   try {
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
@@ -289,7 +291,7 @@ function removeFileQuiet(filePath) {
   }
 }
 
-function removeDirQuiet(dirPath) {
+export function removeDirQuiet(dirPath) {
   if (!dirPath) return;
   try {
     if (fs.existsSync(dirPath)) fs.rmSync(dirPath, { recursive: true, force: true });
@@ -298,7 +300,7 @@ function removeDirQuiet(dirPath) {
   }
 }
 
-async function applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, { overrideAnnotations, backupLocalTrash = true, precomputedTrashPath = null } = {}) {
+export async function applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, { overrideAnnotations, backupLocalTrash = true, precomputedTrashPath = null } = {}) {
   const paths = getAgyPaths(agyDataDir);
   const stagedDb = path.join(extractDir, 'db', 'conversation.db');
   const targetDb = paths.conversationDb(cid);
@@ -442,7 +444,7 @@ async function applyMetadataOnlyLocally(agyDataDir, cid, mergedAnn, remoteIdx, c
   });
 }
 
-function recordBaseState(state, cid, fp, remoteIdx) {
+export function recordBaseState(state, cid, fp, remoteIdx) {
   state.conversations[cid] = {
     baseContentHash: fp.contentHash,
     remoteContentHash: remoteIdx?.contentHash || fp.contentHash,
@@ -583,6 +585,7 @@ export async function runSync(opts = {}) {
   if (!PROFILES.includes(cfg.profile)) {
     throw new Error(`Invalid profile "${cfg.profile}"`);
   }
+  const conflictPolicy = CONFLICT_POLICIES.includes(cfg.conflictPolicy) ? cfg.conflictPolicy : 'keep-winner';
 
   const releaseLock = dryRun ? () => {} : acquireLock({ source: opts.source || 'cli', mode });
   const shutdown = createShutdownController(opts.abortSignal || null);
@@ -1134,41 +1137,251 @@ export async function runSync(opts = {}) {
             return;
           }
 
-          // Case G: True Divergence (Fork-on-Conflict)
+          // Case G: True Divergence (Prefix fast-forward check -> policy: keep-winner | manual | fork)
           const winner = pickDivergenceWinner(localFp, cfg.deviceId, remoteIdx);
           if (dryRun) {
+            const dryAction = conflictPolicy === 'manual'
+              ? 'would-stage-conflict-manual'
+              : conflictPolicy === 'keep-winner'
+                ? 'would-resolve-keep-winner'
+                : 'would-fork-conflict';
             await localMutex(async () => {
               report.conflicts++;
-              report.actions.push({ conversationId: cid, action: 'would-fork-conflict', winner, localSteps: localFp.stepCount, remoteSteps: remoteIdx.stepCount });
+              report.actions.push({
+                conversationId: cid,
+                action: dryAction,
+                policy: conflictPolicy,
+                winner,
+                localSteps: localFp.stepCount,
+                remoteSteps: remoteIdx.stepCount,
+              });
             });
             return;
           }
           if (shutdown.isStopping()) return;
 
           const busy = forceApply ? { busy: false } : await isConversationBusyLocally(cid, localConv.dbPath, cfg.walQuietSec);
-          if (winner === 'remote' && busy.busy) {
-            const dlDir = path.join(tempDir, `dl-${cid}`);
-            try {
-              const { bundlePath } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
-              await localMutex(async () => {
-                await saveToStaging(cid, remoteIdx, bundlePath, `conflict-winner-busy:${busy.reason}`);
-                report.staged++;
-                report.conflicts++;
-                report.actions.push({ conversationId: cid, action: 'conflict-staged-busy', winner, reason: busy.reason });
-              });
-            } finally {
-              removeDirQuiet(dlDir);
-            }
-            return;
-          }
-
           const dlDir = path.join(tempDir, `dl-${cid}`);
-          let conflictForkInfo;
+          let conflictForkInfo = null;
           let trashPath = null;
           let forkFp = null;
 
           try {
             const { bundlePath, extractDir } = await downloadAndVerifyBundle(transport, remoteIdx, dlDir);
+            const prefixCmp = await compareConversationStepPrefixes(
+              localConv.dbPath,
+              path.join(extractDir, 'db', 'conversation.db'),
+            );
+
+            // Step-prefix fast-forward: one side is strictly a clean extension of the other (zero conflict!)
+            if (prefixCmp.isBPrefixOfA && prefixCmp.stepsA >= prefixCmp.stepsB) {
+              if (mode === 'pull') return;
+              if (busy.busy) {
+                await localMutex(async () => {
+                  report.skippedBusy++;
+                  report.actions.push({ conversationId: cid, action: 'skipped-busy-prefix-ff', reason: busy.reason });
+                });
+                return;
+              }
+              writeRemoteLease(transport, cid, cfg);
+              try {
+                const pushed = await pushLocalConversation(transport, agyDataDir, cid, localFp, remoteIdx, cfg, pathCtx, tempDir);
+                await localMutex(async () => {
+                  removeStagedEntry(cid);
+                  recordBaseState(state, cid, localFp, pushed.indexDoc);
+                  saveSyncState(state);
+                  report.pushed++;
+                  report.actions.push({
+                    conversationId: cid,
+                    action: 'pushed-prefix-ff',
+                    title: localFp.title,
+                    rev: pushed.indexDoc.rev,
+                    commonPrefix: prefixCmp.commonPrefix,
+                  });
+                });
+              } finally {
+                clearRemoteLease(transport, cid, cfg.deviceId);
+              }
+              return;
+            }
+
+            if (prefixCmp.isAPrefixOfB && prefixCmp.stepsB > prefixCmp.stepsA) {
+              if (mode === 'push') return;
+              if (busy.busy) {
+                await localMutex(async () => {
+                  await saveToStaging(cid, remoteIdx, bundlePath, 'prefix-ff-busy');
+                  report.staged++;
+                  report.actions.push({ conversationId: cid, action: 'staged-prefix-ff-busy', reason: busy.reason, title: remoteIdx.title });
+                });
+                return;
+              }
+              await localMutex(async () => {
+                const preTrash = fs.existsSync(paths.conversationDb(cid))
+                  ? moveConversationToTrash(agyDataDir, cid, getTrashDir(), 'pre-apply')
+                  : null;
+                const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
+                writeJournal(syncDataDir, cid, {
+                  op: 'apply',
+                  remoteIdx,
+                  stagedBundlePath: journalBundle,
+                  bundleSha256: remoteIdx.bundleSha256,
+                  trashPath: preTrash,
+                });
+                const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, {
+                  backupLocalTrash: false,
+                  precomputedTrashPath: preTrash,
+                });
+                if (!applied.applied) {
+                  await saveToStaging(cid, remoteIdx, bundlePath, applied.reason);
+                  clearJournal(syncDataDir, cid);
+                  removeFileQuiet(journalBundle);
+                  removeDirQuiet(preTrash);
+                  report.staged++;
+                  report.actions.push({ conversationId: cid, action: 'staged-locked', reason: applied.reason });
+                  return;
+                }
+                removeStagedEntry(cid);
+                const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
+                recordBaseState(state, cid, newFp, remoteIdx);
+                saveSyncState(state);
+                clearJournal(syncDataDir, cid);
+                removeFileQuiet(journalBundle);
+                removeDirQuiet(preTrash);
+                report.pulled++;
+                report.actions.push({
+                  conversationId: cid,
+                  action: 'pulled-prefix-ff',
+                  title: remoteIdx.title,
+                  rev: remoteIdx.rev,
+                  commonPrefix: prefixCmp.commonPrefix,
+                });
+              });
+              return;
+            }
+
+            // True step divergence -> handle according to conflictPolicy
+            if (conflictPolicy === 'manual') {
+              await localMutex(async () => {
+                await saveToStaging(cid, remoteIdx, bundlePath, 'conflict-manual-review');
+                report.staged++;
+                report.conflicts++;
+                report.actions.push({
+                  conversationId: cid,
+                  action: 'conflict-staged-manual',
+                  policy: 'manual',
+                  winner,
+                  localSteps: localFp.stepCount,
+                  remoteSteps: remoteIdx.stepCount,
+                  commonPrefix: prefixCmp.commonPrefix,
+                  title: localFp.title || remoteIdx.title || cid,
+                });
+              });
+              return;
+            }
+
+            if (conflictPolicy === 'keep-winner') {
+              if (winner === 'remote') {
+                if (busy.busy) {
+                  await localMutex(async () => {
+                    await saveToStaging(cid, remoteIdx, bundlePath, `conflict-winner-busy:${busy.reason}`);
+                    report.staged++;
+                    report.conflicts++;
+                    report.actions.push({ conversationId: cid, action: 'conflict-staged-busy', policy: 'keep-winner', winner, reason: busy.reason });
+                  });
+                  return;
+                }
+                let appliedOk = false;
+                await localMutex(async () => {
+                  trashPath = moveConversationToTrash(agyDataDir, cid, getTrashDir(), 'conflict-local');
+                  const journalBundle = stageJournalBundle(syncDataDir, cid, bundlePath);
+                  writeJournal(syncDataDir, cid, {
+                    op: 'apply',
+                    remoteIdx,
+                    stagedBundlePath: journalBundle,
+                    bundleSha256: remoteIdx.bundleSha256,
+                    trashPath,
+                  });
+                  const applied = await applyExtractedBundleLocally(agyDataDir, cid, extractDir, remoteIdx, cfg, pathCtx, {
+                    backupLocalTrash: false,
+                    precomputedTrashPath: trashPath,
+                  });
+                  if (!applied.applied) {
+                    await saveToStaging(cid, remoteIdx, bundlePath, `conflict-winner-busy:${applied.reason}`);
+                    clearJournal(syncDataDir, cid);
+                    removeFileQuiet(journalBundle);
+                    removeDirQuiet(trashPath);
+                    trashPath = null;
+                    report.staged++;
+                    report.conflicts++;
+                    report.actions.push({ conversationId: cid, action: 'conflict-staged-busy', policy: 'keep-winner', winner, reason: applied.reason });
+                    return;
+                  }
+                  appliedOk = true;
+                  removeStagedEntry(cid);
+                  const newFp = await computeConversationFingerprint(agyDataDir, cid, { profile: cfg.profile, maxBrainFileMb: cfg.maxBrainFileMb, pathMapperCtx: pathCtx });
+                  recordBaseState(state, cid, newFp, remoteIdx);
+                  saveSyncState(state);
+                  clearJournal(syncDataDir, cid);
+                  removeFileQuiet(journalBundle);
+                  // Keep trashPath intentionally so the user can restore the losing local branch.
+                });
+                if (!appliedOk) return;
+              } else {
+                if (busy.busy) {
+                  await localMutex(async () => {
+                    report.skippedBusy++;
+                    report.actions.push({ conversationId: cid, action: 'skipped-busy-keep-winner', reason: busy.reason });
+                  });
+                  return;
+                }
+                trashPath = archiveExtractedBundleToTrash(extractDir, cid, getTrashDir(), 'conflict-remote');
+                writeRemoteLease(transport, cid, cfg);
+                try {
+                  const pushedWinner = await pushLocalConversation(transport, agyDataDir, cid, localFp, remoteIdx, cfg, pathCtx, tempDir);
+                  await localMutex(async () => {
+                    removeStagedEntry(cid);
+                    recordBaseState(state, cid, localFp, pushedWinner.indexDoc);
+                    saveSyncState(state);
+                  });
+                } finally {
+                  clearRemoteLease(transport, cid, cfg.deviceId);
+                }
+              }
+
+              const keepRecord = {
+                originalConversationId: cid,
+                title: localFp.title || remoteIdx.title || cid,
+                policy: 'keep-winner',
+                resolved: true,
+                resolution: 'auto-keep-winner',
+                winner,
+                localSteps: localFp.stepCount,
+                remoteSteps: remoteIdx.stepCount,
+                commonPrefix: prefixCmp.commonPrefix,
+                forkConversationId: null,
+                forkTitle: null,
+                remoteDeviceName: remoteIdx.updatedByName || remoteIdx.updatedBy,
+                localDeviceName: cfg.deviceName,
+                trashPath,
+              };
+              await localMutex(async () => {
+                appendConflict(keepRecord);
+                report.conflicts++;
+                report.actions.push({ conversationId: cid, action: 'resolved-keep-winner', ...keepRecord });
+              });
+              return;
+            }
+
+            // Explicit 'fork' policy: preserve legacy zero-data-loss Fork-on-Conflict behavior
+            if (winner === 'remote' && busy.busy) {
+              await localMutex(async () => {
+                await saveToStaging(cid, remoteIdx, bundlePath, `conflict-winner-busy:${busy.reason}`);
+                report.staged++;
+                report.conflicts++;
+                report.actions.push({ conversationId: cid, action: 'conflict-staged-busy', policy: 'fork', winner, reason: busy.reason });
+              });
+              return;
+            }
 
             if (winner === 'local') {
               const remSummaryPath = path.join(extractDir, 'meta', 'summary.json');
@@ -1194,6 +1407,7 @@ export async function runSync(opts = {}) {
                   sourceSummaryRow: remSummaryRow,
                   sourceRawSummaryBytes: remRawPb,
                   conflictDeviceName: remoteIdx.updatedByName || remoteIdx.updatedBy || 'remote',
+                  oldConversationId: cid,
                   uriRewriter,
                   projectId: mapProjectId(remoteIdx.projectId || remSummaryRow?.project_id || '', cfg) || undefined,
                 });
@@ -1232,6 +1446,7 @@ export async function runSync(opts = {}) {
                   sourceSummaryRow: localConv.summary,
                   sourceRawSummaryBytes: localConv.summary?.raw_summary || null,
                   conflictDeviceName: cfg.deviceName,
+                  oldConversationId: cid,
                 });
                 writeJournal(syncDataDir, cid, {
                   op: 'conflict-fork',
@@ -1265,26 +1480,30 @@ export async function runSync(opts = {}) {
                 saveSyncState(state);
               });
             }
+
+            const conflictRecord = {
+              originalConversationId: cid,
+              title: localFp.title || remoteIdx.title || cid,
+              policy: 'fork',
+              resolved: false,
+              winner,
+              localSteps: localFp.stepCount,
+              remoteSteps: remoteIdx.stepCount,
+              commonPrefix: prefixCmp.commonPrefix,
+              forkConversationId: conflictForkInfo.conversationId,
+              forkTitle: conflictForkInfo.title,
+              remoteDeviceName: remoteIdx.updatedByName || remoteIdx.updatedBy,
+              localDeviceName: cfg.deviceName,
+              trashPath,
+            };
+            await localMutex(async () => {
+              appendConflict(conflictRecord);
+              report.conflicts++;
+              report.actions.push({ conversationId: cid, action: 'forked-conflict', ...conflictRecord });
+            });
           } finally {
             removeDirQuiet(dlDir);
           }
-
-          const conflictRecord = {
-            originalConversationId: cid,
-            winner,
-            localSteps: localFp.stepCount,
-            remoteSteps: remoteIdx.stepCount,
-            forkConversationId: conflictForkInfo.conversationId,
-            forkTitle: conflictForkInfo.title,
-            remoteDeviceName: remoteIdx.updatedByName || remoteIdx.updatedBy,
-            localDeviceName: cfg.deviceName,
-            trashPath,
-          };
-          await localMutex(async () => {
-            appendConflict(conflictRecord);
-            report.conflicts++;
-            report.actions.push({ conversationId: cid, action: 'forked-conflict', ...conflictRecord });
-          });
         } catch (err) {
           await localMutex(async () => {
             report.errors.push({ conversationId: cid, error: err.message });
@@ -1336,6 +1555,10 @@ export async function applyStaged(opts = {}) {
 
   for (const item of staged) {
     const cid = item.conversationId;
+    if (item.reason === 'conflict-manual-review') {
+      results.push({ conversationId: cid, action: 'needs-manual-review', reason: item.reason });
+      continue;
+    }
     const paths = getAgyPaths(agyDataDir);
     if (!forceApply && fs.existsSync(paths.conversationDb(cid))) {
       const busy = await isConversationBusyLocally(cid, paths.conversationDb(cid), cfg.walQuietSec);

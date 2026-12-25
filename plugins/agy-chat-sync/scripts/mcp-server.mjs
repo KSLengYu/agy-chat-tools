@@ -10,7 +10,14 @@ import { discoverGitRemotes } from '../lib/core/path-mapper.mjs';
 import { createTransport, findRcloneBinary, isLocalRemoteSpec } from '../lib/core/rclone-transport.mjs';
 import { getSqliteAvailability } from '../lib/core/sqlite-backup.mjs';
 import { checkForUpdates, readCachedUpdateInfo, readInstalledVersion } from '../lib/core/update-checker.mjs';
-import { clearSyncLock, getActiveLockInfo, getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
+import { clearSyncLock, CONFLICT_POLICIES, getActiveLockInfo, getConfigPath, loadConfig, saveConfig } from '../lib/config.mjs';
+import {
+  compareConflictPair,
+  listConflictOverview,
+  resolveForkConversation,
+  resolveStagedConflict,
+  restoreArchivedConflict,
+} from '../lib/conflict-resolver.mjs';
 import { getScheduleStatus, installSchedule, uninstallSchedule } from '../lib/scheduler.mjs';
 import { getPendingJournals, listStagedEntries, loadConflicts, loadSyncState } from '../lib/state-store.mjs';
 import { applyStaged, peekConversation, runSync } from '../lib/sync-engine.mjs';
@@ -83,10 +90,12 @@ async function buildDashboardState() {
   const cfg = loadConfig();
   const state = loadSyncState();
   const staged = listStagedEntries();
-  const conflicts = loadConflicts();
   const pendingJournals = getPendingJournals();
   const agyDir = getAgyDataDir();
   const localConvs = fs.existsSync(agyDir) ? await listAllLocalConversations(agyDir) : [];
+  const overview = fs.existsSync(agyDir)
+    ? await listConflictOverview(agyDir)
+    : { pendingConflicts: [], busyStaged: staged, activeForks: [], history: loadConflicts() };
   const doctor = await buildDoctorData();
 
   let devices = [];
@@ -117,13 +126,16 @@ async function buildDashboardState() {
     lastSyncAt: state.lastSyncAt,
     pendingJournals: pendingJournals.length,
     stagedCount: staged.length,
+    pendingConflictCount: overview.pendingConflicts.length,
+    activeForkCount: overview.activeForks.length,
+    busyStagedCount: overview.busyStaged.length,
     staged: staged.map((s) => ({
       conversationId: s.conversationId,
       title: s.title,
       reason: s.reason,
       stagedAt: s.stagedAt,
     })),
-    conflictCount: conflicts.length,
+    conflictCount: overview.history.length,
     devices,
     schedule: getScheduleStatus(),
     doctor,
@@ -362,12 +374,78 @@ const server = createMcpStdioServer({
     {
       name: 'sync_list_conflicts',
       title: 'List sync conflicts',
-      description: 'Read recorded fork-on-conflict entries from conflicts.json.',
+      description: 'Read pending manual conflicts, active conflict forks, busy-staged items, and history.',
       inputSchema: { type: 'object', properties: {} },
       _meta: APP_ONLY,
       handler: async () => {
-        const list = loadConflicts();
-        return { count: list.length, conflicts: list };
+        const overview = await listConflictOverview(getAgyDataDir());
+        return {
+          count: overview.history.length,
+          conflicts: overview.history,
+          ...overview,
+        };
+      },
+    },
+    {
+      name: 'sync_compare_conflict',
+      title: 'Compare conflict pair',
+      description: 'Compare step prefixes and recent messages between local/remote staged or original/fork conversations.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          originalCid: { type: 'string' },
+          forkCid: { type: 'string' },
+          stagedCid: { type: 'string' },
+          tail: { type: 'number' },
+        },
+      },
+      _meta: APP_ONLY,
+      handler: async (args = {}) => compareConflictPair(getAgyDataDir(), {
+        originalCid: args.originalCid ? String(args.originalCid) : undefined,
+        forkCid: args.forkCid ? String(args.forkCid) : undefined,
+        stagedCid: args.stagedCid ? String(args.stagedCid) : undefined,
+        tail: args.tail ? Number(args.tail) : 12,
+      }),
+    },
+    {
+      name: 'sync_resolve_conflict',
+      title: 'Resolve conflict or restore archived branch',
+      description: 'Resolve an active conflict fork, a staged manual-review conflict, or restore a branch from sync-trash/.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['fork', 'staged', 'restore'] },
+          originalCid: { type: 'string' },
+          forkCid: { type: 'string' },
+          action: { type: 'string', enum: ['keep-original', 'use-fork', 'keep-both'] },
+          cid: { type: 'string' },
+          choice: { type: 'string', enum: ['keep-local', 'use-remote', 'fork'] },
+          trashPath: { type: 'string' },
+        },
+        required: ['kind'],
+      },
+      _meta: APP_ONLY,
+      handler: async (args = {}) => {
+        const agyDir = getAgyDataDir();
+        if (args.kind === 'fork') {
+          return resolveForkConversation(agyDir, {
+            originalCid: args.originalCid ? String(args.originalCid) : undefined,
+            forkCid: String(args.forkCid || ''),
+            action: String(args.action || ''),
+          });
+        }
+        if (args.kind === 'staged') {
+          return resolveStagedConflict(agyDir, {
+            cid: String(args.cid || ''),
+            choice: String(args.choice || ''),
+          });
+        }
+        if (args.kind === 'restore') {
+          return restoreArchivedConflict(agyDir, {
+            trashPath: String(args.trashPath || ''),
+          });
+        }
+        throw new Error(`Unknown resolve kind: ${args.kind}`);
       },
     },
     {
@@ -421,9 +499,14 @@ const server = createMcpStdioServer({
       _meta: APP_ONLY,
       handler: async (args = {}) => {
         const cfg = loadConfig();
-        const allowed = ['remote', 'deviceName', 'profile', 'concurrency', 'walQuietSec', 'trashRetentionDays', 'maxTrashMb', 'autoHook', 'hookMinIntervalMin'];
+        const allowed = ['remote', 'deviceName', 'profile', 'conflictPolicy', 'concurrency', 'walQuietSec', 'trashRetentionDays', 'maxTrashMb', 'autoHook', 'hookMinIntervalMin'];
         for (const key of allowed) {
-          if (args[key] !== undefined) cfg[key] = args[key];
+          if (args[key] !== undefined) {
+            if (key === 'conflictPolicy' && !CONFLICT_POLICIES.includes(args[key])) {
+              throw new Error(`Invalid conflictPolicy: ${args[key]}`);
+            }
+            cfg[key] = args[key];
+          }
         }
         const saved = saveConfig(cfg);
         return { ok: true, configPath: saved, config: cfg };

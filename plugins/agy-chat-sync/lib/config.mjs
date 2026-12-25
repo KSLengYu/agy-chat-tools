@@ -6,6 +6,7 @@ import { getPluginDataDir } from './core/agy-paths.mjs';
 import { acquireJobLock, forceClearLock, getActiveLock } from './core/job-lock.mjs';
 
 export const PLUGIN_NAME = 'agy-chat-sync';
+export const CONFLICT_POLICIES = ['keep-winner', 'manual', 'fork'];
 
 export function getSyncDataDir() {
   return getPluginDataDir(PLUGIN_NAME);
@@ -56,6 +57,7 @@ export function defaultConfig() {
     walQuietSec: 15,
     trashRetentionDays: 7,
     maxTrashMb: 512,
+    conflictPolicy: 'keep-winner',
     autoHook: false,
     hookMinIntervalMin: 5,
     concurrency: 4,
@@ -72,6 +74,7 @@ export function loadConfig() {
     return {
       ...defaults,
       ...parsed,
+      conflictPolicy: CONFLICT_POLICIES.includes(parsed.conflictPolicy) ? parsed.conflictPolicy : defaults.conflictPolicy,
       deviceId: parsed.deviceId || defaults.deviceId,
       deviceName: parsed.deviceName || defaults.deviceName,
     };

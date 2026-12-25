@@ -937,6 +937,48 @@ html, body {
   margin: 0;
 }
 
+.compare-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-3);
+}
+@media (min-width: 620px) {
+  .compare-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.compare-col {
+  background: var(--bg-subtle);
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.compare-col-head {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--separator);
+  background: var(--bg-cell);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.compare-msgs {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 360px;
+  overflow-y: auto;
+}
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
 /* ---------- Empty State ---------- */
 .empty-state {
   padding: 28px 20px;
